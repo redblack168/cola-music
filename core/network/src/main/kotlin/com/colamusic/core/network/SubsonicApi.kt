@@ -14,6 +14,7 @@ import com.colamusic.core.network.dto.PlaylistsResponse
 import com.colamusic.core.network.dto.RandomSongsResponse
 import com.colamusic.core.network.dto.ScanStatusResponse
 import com.colamusic.core.network.dto.Search3Response
+import com.colamusic.core.network.dto.SongDetailResponse
 import com.colamusic.core.network.dto.StarredResponse
 import com.colamusic.core.network.dto.SubsonicEnvelope
 import retrofit2.http.GET
@@ -51,6 +52,9 @@ interface SubsonicApi {
 
     @GET("rest/getAlbum.view")
     suspend fun getAlbum(@Query("id") id: String): SubsonicEnvelope<AlbumDetailResponse>
+
+    @GET("rest/getSong.view")
+    suspend fun getSong(@Query("id") id: String): SubsonicEnvelope<SongDetailResponse>
 
     @GET("rest/getAlbumList2.view")
     suspend fun getAlbumList2(

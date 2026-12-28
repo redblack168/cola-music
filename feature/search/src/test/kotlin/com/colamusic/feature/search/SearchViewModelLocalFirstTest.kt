@@ -14,8 +14,14 @@ import com.colamusic.core.network.MusicServerRepository
 import com.colamusic.core.network.bridge.BridgeClient
 import com.colamusic.core.network.bridge.BridgeConfig
 import com.colamusic.core.network.bridge.BridgeConfigStore
+import com.colamusic.core.network.bridge.BridgeSiteStatus
+import com.colamusic.core.network.bridge.BridgeStatusResponse
+import com.colamusic.core.network.bridge.ColaJob
+import com.colamusic.core.network.bridge.ColaTrackRef
 import com.colamusic.core.network.bridge.PtSearchResponse
 import com.colamusic.core.network.bridge.PtTorrentCandidate
+import com.colamusic.core.network.bridge.TorrentFileReader
+import java.io.ByteArrayInputStream
 import com.colamusic.core.player.PlayerController
 import com.colamusic.core.player.StreamPolicy
 import io.mockk.Called
@@ -441,7 +447,7 @@ class SearchViewModelLocalFirstTest {
 
     @Test
     fun ptManualSearchReportsPartialProviderFailureAlongsideResultsAndDistinguishesAllProviderFailure() = runTest(testDispatcher) {
-        val enabledCfg = BridgeConfig(baseUrl = "http://nas.local:8765", apiKey = "test-key", enabled = true)
+        val enabledCfg = BridgeConfig(baseUrl = "https://bridge.example.local:8765", apiKey = "test-key", enabled = true)
         every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
         every { bridgeConfigStore.current() } returns enabledCfg
         coEvery { repo.search("青色") } returns Outcome.Success(SearchResult.Empty)
@@ -636,5 +642,261 @@ class SearchViewModelLocalFirstTest {
         // LIKE ran ONLY for 1 CJK + 2 non-CJK infix = 3 calls (0 LIKE calls on the 12 non-CJK prefix queries).
         assertEquals(15, ftsCalls)
         assertEquals(3, likeCalls)
+    }
+
+    @Test
+    fun topThreePreservesServerRankAndPreselectsBestCompatibleLosslessWithoutAutoSubmitting() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.0", manualImport = true, selectedDownload = true),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        // Server order: [DSD64, 24bit FLAC, 16bit FLAC, 320 MP3] -> display MUST preserve exact server order,
+        // visible defaults to top 3, and preselection chooses compatible 24bit FLAC (sel-2) over DSD64!
+        val results = listOf(
+            PtTorrentCandidate("mteam", "M-Team", "t1", "Album DSD64", qualityBadge = "DSD64", qualityTier = "dsd", selectionId = "sel-1"),
+            PtTorrentCandidate("mteam", "M-Team", "t2", "Album 24bit FLAC", qualityBadge = "24bit FLAC", qualityTier = "hi_res", sizeBytes = 800_000_000, selectionId = "sel-2"),
+            PtTorrentCandidate("dic", "DIC Music", "t3", "Album 16bit FLAC", qualityBadge = "FLAC 16bit", qualityTier = "lossless", sizeBytes = 350_000_000, selectionId = "sel-3"),
+            PtTorrentCandidate("mteam", "M-Team", "t4", "Album MP3 320", qualityBadge = "MP3 320", qualityTier = "high_lossy", selectionId = "sel-4"),
+        )
+        coEvery { bridgeClient.search("晴天") } returns Outcome.Success(PtSearchResponse(query = "晴天", results = results))
+
+        val vm = createVm()
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // Preserves server rank, top 3 visible by default, 1 hidden
+        assertEquals(listOf("t1", "t2", "t3"), vm.state.value.visiblePtResults.map { it.torrentId })
+        assertEquals(1, vm.state.value.hiddenPtResultCount)
+        // Best compatible lossless/high bit depth preselected, NEVER auto-submitted
+        assertEquals(listOf("sel-2"), vm.state.value.selectedQueue.map { it.selectionId })
+        coVerify(exactly = 0) { bridgeClient.selectDownload(any()) }
+    }
+
+    @Test
+    fun capabilityGatesBlockLegacyBridgeAndMissingSelectionId() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        // Old read-only catalog Bridge: both manual_import and selected_download false
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "catalog-only-1.0", manualImport = false, selectedDownload = false),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Failure(
+            java.io.IOException("404"),
+            "当前服务端版本暂不支持该接口 (HTTP 404)",
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val candidateWithSel = PtTorrentCandidate("mteam", "M-Team", "t1", "Album", qualityBadge = "FLAC", selectionId = "sel-1")
+        val candidateWithoutSel = PtTorrentCandidate("mteam", "M-Team", "t2", "Catalog Only", qualityBadge = "仅目录", selectionId = null)
+        coEvery { bridgeClient.search("test") } returns Outcome.Success(
+            PtSearchResponse(query = "test", results = listOf(candidateWithSel, candidateWithoutSel)),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+        assertFalse(vm.state.value.bridgeSelectedDownload)
+        assertFalse(vm.state.value.bridgeManualImport)
+        // Legacy 404 on silent startup refresh does not break read-only experience
+        assertNull(vm.state.value.colaJobsError)
+
+        vm.updateQuery("test")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        vm.togglePtSelection(candidateWithSel)
+        vm.requestSingleSelectDownload(candidateWithSel)
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        assertFalse(vm.state.value.confirmingSelectedQueue)
+
+        // Now upgrade Bridge to selected_download=true, still must reject item without selection_id
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.0", manualImport = false, selectedDownload = true),
+        )
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+        vm.togglePtSelection(candidateWithoutSel)
+        vm.requestSingleSelectDownload(candidateWithoutSel)
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        coVerify(exactly = 0) { bridgeClient.selectDownload(any()) }
+    }
+
+    @Test
+    fun multiSearchCollectionAndSequentialBulkSubmitSummarizesPartialFailureWithoutRepeatingCompleted() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.0", manualImport = false, selectedDownload = true),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val a1 = PtTorrentCandidate("mteam", "M-Team", "a1", "专辑A 24bit", qualityBadge = "24bit FLAC", selectionId = "sel-A1")
+        val a2 = PtTorrentCandidate("mteam", "M-Team", "a2", "专辑A 16bit", qualityBadge = "FLAC", selectionId = "sel-A2")
+        val b1 = PtTorrentCandidate("mteam", "M-Team", "b1", "专辑B FLAC", qualityBadge = "FLAC", selectionId = "sel-B1")
+        coEvery { bridgeClient.search("A") } returns Outcome.Success(PtSearchResponse(query = "A", results = listOf(a1, a2)))
+        coEvery { bridgeClient.search("B") } returns Outcome.Success(PtSearchResponse(query = "B", results = listOf(b1)))
+
+        coEvery { bridgeClient.selectDownload("sel-A1") } returns Outcome.Success(
+            ColaJob(id = "job-A1", state = "queued", name = "专辑A 24bit", progress = 0f),
+        )
+        coEvery { bridgeClient.selectDownload("sel-B1") } returns Outcome.Failure(
+            RuntimeException("503"),
+            "远端站点限流",
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        // Search A -> sel-A1 preselected; also manually add sel-A2, then remove sel-A2
+        vm.updateQuery("A")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        vm.togglePtSelection(a2)
+        assertEquals(listOf("sel-A1", "sel-A2"), vm.state.value.selectedQueue.map { it.selectionId })
+        vm.removeSelectedItem("sel-A2")
+        assertEquals(listOf("sel-A1"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // Clear query and search B -> sel-A1 persists and sel-B1 is collected too
+        vm.updateQuery("")
+        runCurrent()
+        assertEquals(listOf("sel-A1"), vm.state.value.selectedQueue.map { it.selectionId })
+        vm.updateQuery("B")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        assertEquals(listOf("sel-A1", "sel-B1"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // ONE confirmation submits sequentially; sel-A1 succeeds (removed immediately), sel-B1 fails (kept)
+        vm.requestConfirmSelectedQueue()
+        assertTrue(vm.state.value.confirmingSelectedQueue)
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+
+        assertFalse(vm.state.value.confirmingSelectedQueue)
+        assertEquals(listOf("sel-B1"), vm.state.value.selectedQueue.map { it.selectionId })
+        assertEquals(listOf("job-A1"), vm.state.value.colaJobs.map { it.id })
+        assertTrue(vm.state.value.colaTasksOpen)
+        val summary = vm.state.value.lastBatchSummary!!
+        assertEquals(listOf("专辑A 24bit"), summary.succeededNames)
+        assertEquals(listOf("专辑B FLAC" to "远端站点限流"), summary.failures)
+
+        // Retrying confirmation now ONLY submits sel-B1, NEVER repeats completed sel-A1
+        coEvery { bridgeClient.selectDownload("sel-B1") } returns Outcome.Success(
+            ColaJob(id = "job-B1", state = "queued", name = "专辑B FLAC", progress = 0f),
+        )
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-A1") }
+        coVerify(exactly = 2) { bridgeClient.selectDownload("sel-B1") }
+    }
+
+    @Test
+    fun secondaryTorrentFallbackEnforces4MiBCapAndRequiresExplicitConfirm() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.0", manualImport = true, selectedDownload = false),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        val validBytes = "d4:infod4:name4:testee".toByteArray()
+        val oversizedBytes = ByteArray(TorrentFileReader.MAX_TORRENT_BYTES + 1) { 'x'.code.toByte() }
+        coEvery { bridgeClient.importTorrent(any()) } returns Outcome.Success(
+            ColaJob(id = "imp-1", state = "queued", name = "ok.torrent", progress = 0f),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        vm.stageTorrentStreams(
+            listOf(
+                "ok.torrent" to ByteArrayInputStream(validBytes),
+                "huge.torrent" to ByteArrayInputStream(oversizedBytes),
+            ),
+        )
+        // Oversized rejected with message; valid file staged but NOT auto-sent
+        assertEquals(1, vm.state.value.pendingTorrentImports.size)
+        assertTrue((vm.state.value.fnosActionError ?: "").contains("4 MiB"))
+        coVerify(exactly = 0) { bridgeClient.importTorrent(any()) }
+
+        // Explicit confirm sends only the valid staged file
+        vm.confirmTorrentImports()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.pendingTorrentImports.isEmpty())
+        assertEquals(listOf("imp-1"), vm.state.value.colaJobs.map { it.id })
+        coVerify(exactly = 1) { bridgeClient.importTorrent(any()) }
+    }
+
+    @Test
+    fun partialDicErrorExposesBrowserHintAndTasksPersistAcrossClearAndPlayByIdNeverAutoplays() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        val readyTrack = ColaTrackRef(id = "nd-song-55", title = "夜曲", artist = "周杰伦")
+        val readyJob = ColaJob(id = "j-ready", state = "ready", name = "十一月的萧邦", progress = 1f, tracks = listOf(readyTrack))
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.0",
+                manualImport = true,
+                selectedDownload = true,
+                sites = listOf(BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = false, message = "auth failed")),
+            ),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(listOf(readyJob))
+        val actualSong = Song(
+            id = "nd-song-55",
+            title = "夜曲",
+            album = "十一月的萧邦",
+            albumId = "alb-55",
+            artist = "周杰伦",
+            artistId = "art-1",
+            duration = 226,
+            bitRate = 1050,
+            sampleRate = 44_100,
+            bitDepth = 16,
+            suffix = "flac",
+        )
+        coEvery { repo.songById("nd-song-55") } returns Outcome.Success(actualSong)
+
+        val vm = createVm()
+        // Simulates relaunch / screen start loading existing ready job
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        assertTrue(vm.state.value.showDicBrowserHint)
+        assertEquals(listOf("j-ready"), vm.state.value.colaJobs.map { it.id })
+        // Ready job MUST NEVER autoplay!
+        verify(exactly = 0) { controller.play(any()) }
+        verify(exactly = 0) { controller.playQueue(any(), any()) }
+
+        // Clearing query preserves tasks
+        vm.updateQuery("")
+        runCurrent()
+        assertEquals(listOf("j-ready"), vm.state.value.colaJobs.map { it.id })
+
+        // Explicit user tap loads actual Navidrome song by ID and plays
+        var openedPlayer = false
+        vm.playReadyTrack(readyTrack) { openedPlayer = true }
+        advanceUntilIdle()
+        assertTrue(openedPlayer)
+        coVerify(exactly = 1) { repo.songById("nd-song-55") }
+        verify(exactly = 1) { controller.play(actualSong) }
     }
 }

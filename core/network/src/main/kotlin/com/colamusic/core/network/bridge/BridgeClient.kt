@@ -11,8 +11,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.logging.HttpLoggingInterceptor
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Named
@@ -22,10 +24,11 @@ import javax.inject.Singleton
  * HTTP client for the user's optional self-hosted fnOS Bridge service.
  *
  * Security hardening:
- * - Uses a dedicated OkHttp client with automatic redirects disabled so `X-Bridge-Key`
- *   is NEVER forwarded across hosts or over an HTTPS→HTTP downgrade.
- * - Uses the plain OkHttp stack so Subsonic/Emby/Plex interceptors never interfere.
- * - Never includes the API key in log output or exception messages.
+ * - Strips HTTP logging interceptors so `X-Bridge-Key`, URLs, and raw torrent bytes are never logged.
+ * - Disables automatic redirects; GET allows up to 3 same-host non-downgrading redirects, while
+ *   ALL write requests (`POST`/`DELETE`) reject ANY redirect and disable `retryOnConnectionFailure`
+ *   so writes are never blindly retried or redirected.
+ * - Never includes the API key or torrent contents in log output or exception messages.
  */
 @Singleton
 class BridgeClient @Inject constructor(
@@ -33,12 +36,21 @@ class BridgeClient @Inject constructor(
     private val json: Json,
     private val store: BridgeConfigStore,
 ) {
-    private val bridgeHttp: OkHttpClient = http.newBuilder()
+    private val readBridgeHttp: OkHttpClient = http.newBuilder()
+        .apply {
+            interceptors().removeAll { it is HttpLoggingInterceptor }
+            networkInterceptors().removeAll { it is HttpLoggingInterceptor }
+        }
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
 
+    private val writeBridgeHttp: OkHttpClient = readBridgeHttp.newBuilder()
+        .retryOnConnectionFailure(false)
+        .build()
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val torrentMediaType = "application/x-bittorrent".toMediaType()
 
     fun currentConfig(): BridgeConfig = store.current()
 
@@ -61,6 +73,60 @@ class BridgeClient @Inject constructor(
             method = "GET",
         ) { body -> json.decodeFromString<PtSearchResponse>(body) }
     }
+
+    /**
+     * Imports a user-confirmed local `.torrent` file (raw `application/x-bittorrent` bytes, <= 4 MiB)
+     * to fnOS via `POST /api/v1/cola/import` with `X-Cola-Confirm: 1`.
+     * Rejects redirects, never blindly retries, accepts HTTP 200 or 202 only.
+     */
+    suspend fun importTorrent(torrentBytes: ByteArray): Outcome<ColaJob> {
+        if (torrentBytes.isEmpty()) {
+            return Outcome.Failure(IllegalArgumentException("empty torrent"), "所选种子文件为空")
+        }
+        if (torrentBytes.size > TorrentFileReader.MAX_TORRENT_BYTES) {
+            return Outcome.Failure(
+                IllegalArgumentException("torrent exceeds limit"),
+                "种子文件超过 4 MiB 上限，已取消导入",
+            )
+        }
+        return executeRequest(
+            config = store.current(),
+            pathSegments = listOf("api", "v1", "cola", "import"),
+            method = "POST",
+            extraHeaders = mapOf(HEADER_CONFIRM to "1"),
+            body = torrentBytes.toRequestBody(torrentMediaType),
+            acceptedCodes = ACCEPTED_WRITE_CODES,
+        ) { body -> json.decodeFromString<ColaJob>(body) }
+    }
+
+    /**
+     * Submits a user-confirmed PT result selection by opaque `selection_id` to
+     * `POST /api/v1/cola/select` with `X-Cola-Confirm: 1`.
+     * Rejects redirects, never blindly retries, accepts HTTP 200 or 202 only.
+     */
+    suspend fun selectDownload(selectionId: String): Outcome<ColaJob> {
+        val trimmed = selectionId.trim()
+        if (trimmed.isEmpty()) {
+            return Outcome.Failure(IllegalArgumentException("blank selection_id"), "该条目不支持直接选择下载")
+        }
+        val payload = json.encodeToString(ColaSelectRequest(selectionId = trimmed))
+        return executeRequest(
+            config = store.current(),
+            pathSegments = listOf("api", "v1", "cola", "select"),
+            method = "POST",
+            extraHeaders = mapOf(HEADER_CONFIRM to "1"),
+            body = payload.toRequestBody(jsonMediaType),
+            acceptedCodes = ACCEPTED_WRITE_CODES,
+        ) { body -> json.decodeFromString<ColaJob>(body) }
+    }
+
+    /** Lists active & recent fnOS Cola download/indexing jobs via `GET /api/v1/cola/jobs`. */
+    suspend fun listColaJobs(): Outcome<List<ColaJob>> =
+        executeJson(
+            config = store.current(),
+            pathSegments = listOf("api", "v1", "cola", "jobs"),
+            method = "GET",
+        ) { body -> json.decodeFromString<List<ColaJob>>(body) }
 
     suspend fun startDownload(request: PtDownloadRequest): Outcome<PtDownloadJob> =
         executeJson(
@@ -91,6 +157,24 @@ class BridgeClient @Inject constructor(
         method: String,
         bodyJson: String? = null,
         decode: (String) -> T,
+    ): Outcome<T> = executeRequest(
+        config = config,
+        pathSegments = pathSegments,
+        queryParams = queryParams,
+        method = method,
+        body = if (method == "POST") (bodyJson ?: "{}").toRequestBody(jsonMediaType) else null,
+        decode = decode,
+    )
+
+    private suspend fun <T> executeRequest(
+        config: BridgeConfig,
+        pathSegments: List<String>,
+        queryParams: Map<String, String> = emptyMap(),
+        method: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        body: RequestBody? = null,
+        acceptedCodes: Set<Int>? = null,
+        decode: (String) -> T,
     ): Outcome<T> = withContext(Dispatchers.IO) {
         val base = config.baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
             ?: return@withContext Outcome.Failure(
@@ -117,22 +201,27 @@ class BridgeClient @Inject constructor(
         pathSegments.forEach { urlBuilder.addPathSegment(it) }
         queryParams.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
         val initialUrl = urlBuilder.build()
+        val isWrite = method != "GET" && method != "HEAD"
 
         outcome {
-            executeWithSameHostRedirects(
+            executeWithRedirectPolicy(
                 originUrl = initialUrl,
                 apiKey = trimmedKey,
                 method = method,
-                bodyJson = bodyJson,
+                extraHeaders = extraHeaders,
+                body = body,
+                allowSameHostRedirects = !isWrite,
             ).use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
+                val ok = if (acceptedCodes != null) resp.code in acceptedCodes else resp.isSuccessful
+                if (!ok) {
                     val detail = runCatching { json.decodeFromString<BridgeErrorBody>(raw).detail }
                         .getOrNull()
                         ?.takeIf { it.isNotBlank() }
                     val msg = detail ?: "HTTP ${resp.code}"
                     when (resp.code) {
                         401, 403 -> throw IllegalStateException("Bridge 认证失败：$msg")
+                        404, 405 -> throw IOException(detail ?: "当前服务端版本暂不支持该接口 (HTTP ${resp.code})")
                         503 -> throw IOException(detail ?: "PT 站点凭据未配置或服务暂不可用 (HTTP 503)")
                         else -> throw IOException("Bridge 请求失败：$msg")
                     }
@@ -142,19 +231,23 @@ class BridgeClient @Inject constructor(
         }
     }
 
-    private fun executeWithSameHostRedirects(
+    private fun executeWithRedirectPolicy(
         originUrl: HttpUrl,
         apiKey: String,
         method: String,
-        bodyJson: String?,
+        extraHeaders: Map<String, String>,
+        body: RequestBody?,
+        allowSameHostRedirects: Boolean,
     ): Response {
+        val client = if (allowSameHostRedirects) readBridgeHttp else writeBridgeHttp
         var currentUrl = originUrl
         var currentMethod = method
-        var currentBody = bodyJson
+        var currentBody = body
 
-        for (hop in 0..MAX_REDIRECT_HOPS) {
-            val req = buildRequest(currentUrl, apiKey, currentMethod, currentBody)
-            val resp = bridgeHttp.newCall(req).execute()
+        val maxHops = if (allowSameHostRedirects) MAX_REDIRECT_HOPS else 0
+        for (hop in 0..maxHops) {
+            val req = buildRequest(currentUrl, apiKey, currentMethod, extraHeaders, currentBody)
+            val resp = client.newCall(req).execute()
             if (resp.code !in REDIRECT_CODES) {
                 return resp
             }
@@ -162,7 +255,10 @@ class BridgeClient @Inject constructor(
             val code = resp.code
             resp.close()
 
-            if (hop == MAX_REDIRECT_HOPS) {
+            if (!allowSameHostRedirects) {
+                throw IOException("写操作已拒绝重定向 (HTTP $code)")
+            }
+            if (hop == maxHops) {
                 throw IOException("Bridge 重定向次数过多")
             }
             if (location.isNullOrBlank()) {
@@ -186,22 +282,26 @@ class BridgeClient @Inject constructor(
         url: HttpUrl,
         apiKey: String,
         method: String,
-        bodyJson: String?,
+        extraHeaders: Map<String, String>,
+        body: RequestBody?,
     ): Request {
         val builder = Request.Builder()
             .url(url)
             .header("X-Bridge-Key", apiKey)
             .header("Accept", "application/json")
+        extraHeaders.forEach { (k, v) -> builder.header(k, v) }
         return when (method) {
-            "POST" -> builder.post((bodyJson ?: "{}").toRequestBody(jsonMediaType)).build()
+            "POST" -> builder.post(body ?: "{}".toRequestBody(jsonMediaType)).build()
             "DELETE" -> builder.delete().build()
             else -> builder.get().build()
         }
     }
 
     companion object {
+        internal const val HEADER_CONFIRM = "X-Cola-Confirm"
         private const val MAX_REDIRECT_HOPS = 3
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+        private val ACCEPTED_WRITE_CODES = setOf(200, 202)
 
         internal fun isAllowedRedirect(origin: HttpUrl, target: HttpUrl): Boolean {
             if (target.scheme != "http" && target.scheme != "https") return false

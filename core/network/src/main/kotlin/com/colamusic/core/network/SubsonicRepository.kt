@@ -173,6 +173,14 @@ class SubsonicRepository @Inject constructor(
         detail.toDomain()
     }
 
+    override suspend fun songById(songId: String): Outcome<Song> = outcome {
+        val r = api.getSong(songId).response
+        checkOk(r.status, r.error, "songById")
+        val dto = r.song?.takeIf { it.id.isNotBlank() }
+            ?: throw NoSuchElementException("Song $songId not found")
+        dto.toDomain()
+    }
+
     override suspend fun randomSongs(size: Int): Outcome<List<Song>> = outcome {
         val r = api.getRandomSongs(size = size, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "randomSongs")

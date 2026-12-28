@@ -45,8 +45,8 @@ android {
         applicationId = "com.colamusic"
         minSdk = 26
         targetSdk = 35
-        versionCode = 38
-        versionName = "0.4.11"
+        versionCode = 39
+        versionName = "0.4.12"
         vectorDrawables { useSupportLibrary = true }
         resourceConfigurations.addAll(listOf("en", "zh-rCN", "zh-rTW"))
     }

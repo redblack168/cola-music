@@ -242,4 +242,242 @@ class BridgeModelsAndConfigTest {
         assertEquals("Missing site keys for PT metadata search", searchRes.message)
         assertFalse((searchRes.message ?: "").contains("never-log-this-key"))
     }
+
+    @Test
+    fun statusDefaultsCapabilitiesFalseOnOlderBridgeAndParsesWhenPresent() {
+        val older = json.decodeFromString<BridgeStatusResponse>(
+            """{"ok":true,"version":"catalog-only-1.0","qbittorrent_ok":false,"navidrome_ok":false,"sites":[]}""",
+        )
+        assertFalse(older.manualImport)
+        assertFalse(older.selectedDownload)
+        assertNull(older.resolvedMusicDestination)
+
+        val newer = json.decodeFromString<BridgeStatusResponse>(
+            """
+            {
+              "ok": true,
+              "version": "cola-bridge-2.0",
+              "manual_import": true,
+              "selected_download": true,
+              "music_destination": "Server Music Library",
+              "sites": []
+            }
+            """.trimIndent(),
+        )
+        assertTrue(newer.manualImport)
+        assertTrue(newer.selectedDownload)
+        assertEquals("Server Music Library", newer.resolvedMusicDestination)
+    }
+
+    @Test
+    fun selectDownloadSendsConfirmHeaderJsonBodyAndAccepts200And202AndRejectsWriteRedirects() = runTest {
+        var capturedMethod: String? = null
+        var capturedPath: String? = null
+        var capturedConfirm: String? = null
+        var capturedKey: String? = null
+        var capturedBody: String? = null
+        var statusCodeToReturn = 202
+        var redirectLocation: String? = null
+
+        val loggedLines = mutableListOf<String>()
+        val loggingInterceptor = okhttp3.logging.HttpLoggingInterceptor { line -> loggedLines += line }.apply {
+            level = okhttp3.logging.HttpLoggingInterceptor.Level.BODY
+        }
+
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor(loggingInterceptor)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                capturedMethod = req.method
+                capturedPath = req.url.encodedPath
+                capturedConfirm = req.header("X-Cola-Confirm")
+                capturedKey = req.header("X-Bridge-Key")
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                capturedBody = buf.readUtf8()
+                val builder = Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(statusCodeToReturn)
+                    .message("Mock")
+                if (redirectLocation != null) {
+                    builder.header("Location", redirectLocation!!)
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                } else {
+                    builder.body(
+                        """{"id":"job-1","state":"queued","name":"Album FLAC","progress":0.0,"tracks":[]}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    )
+                }
+                builder.build()
+            }
+            .build()
+
+        val store = mockk<BridgeConfigStore>()
+        every { store.current() } returns BridgeConfig(
+            baseUrl = "https://bridge.example.local:8765",
+            apiKey = "top-secret-bridge-key",
+            enabled = true,
+        )
+        val client = BridgeClient(mockHttp, json, store)
+
+        // Blank selection_id fails locally with zero network calls
+        assertTrue(client.selectDownload("   ") is Outcome.Failure)
+        assertNull(capturedPath)
+
+        // HTTP 202 Accepted
+        val res202 = client.selectDownload("sel-opaque-42") as Outcome.Success
+        assertEquals("POST", capturedMethod)
+        assertEquals("/api/v1/cola/select", capturedPath)
+        assertEquals("1", capturedConfirm)
+        assertEquals("top-secret-bridge-key", capturedKey)
+        assertEquals("""{"selection_id":"sel-opaque-42"}""", capturedBody)
+        assertEquals("job-1", res202.value.id)
+        assertEquals("queued", res202.value.state)
+        // HttpLoggingInterceptor was stripped -> zero lines logged
+        assertTrue(loggedLines.isEmpty())
+
+        // HTTP 200 OK
+        statusCodeToReturn = 200
+        val res200 = client.selectDownload("sel-opaque-43") as Outcome.Success
+        assertEquals("job-1", res200.value.id)
+
+        // Even same-host 302 redirect on POST must be rejected
+        statusCodeToReturn = 302
+        redirectLocation = "/api/v1/cola/select"
+        val redirFail = client.selectDownload("sel-opaque-44") as Outcome.Failure
+        assertFalse((redirFail.message ?: "").contains("top-secret-bridge-key"))
+    }
+
+    @Test
+    fun importTorrentSendsRawBittorrentBytesConfirmHeaderEnforces4MiBCapAndRejectsRedirects() = runTest {
+        var capturedContentType: String? = null
+        var capturedConfirm: String? = null
+        var capturedBytes: ByteArray? = null
+        var callCount = 0
+        var returnCode = 202
+
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                callCount += 1
+                val req = chain.request()
+                capturedContentType = req.body?.contentType()?.toString()
+                capturedConfirm = req.header("X-Cola-Confirm")
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                capturedBytes = buf.readByteArray()
+                val builder = Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(returnCode)
+                    .message("Mock")
+                if (returnCode == 307) {
+                    builder.header("Location", "/api/v1/cola/import")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                } else if (returnCode == 400) {
+                    builder.body("""{"detail":"Invalid torrent metadata"}""".toResponseBody("application/json".toMediaType()))
+                } else {
+                    builder.body(
+                        """{"id":"imp-9","state":"queued","name":"Imported.torrent","progress":0.0,"tracks":[]}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    )
+                }
+                builder.build()
+            }
+            .build()
+
+        val store = mockk<BridgeConfigStore>()
+        every { store.current() } returns BridgeConfig(
+            baseUrl = "https://bridge.example.local:8765",
+            apiKey = "secret-key",
+            enabled = true,
+        )
+        val client = BridgeClient(mockHttp, json, store)
+
+        // > 4 MiB rejected locally with zero network calls
+        val oversized = ByteArray(TorrentFileReader.MAX_TORRENT_BYTES + 1) { 'a'.code.toByte() }
+        assertTrue(client.importTorrent(oversized) is Outcome.Failure)
+        assertEquals(0, callCount)
+
+        // Valid bencode torrent bytes
+        val sampleTorrent = "d8:announce15:https://t.local4:infod4:name4:testee".toByteArray()
+        val ok = client.importTorrent(sampleTorrent) as Outcome.Success
+        assertEquals(1, callCount)
+        assertEquals("application/x-bittorrent", capturedContentType)
+        assertEquals("1", capturedConfirm)
+        assertTrue(sampleTorrent.contentEquals(capturedBytes))
+        assertEquals("imp-9", ok.value.id)
+
+        // Error detail surfaced cleanly
+        returnCode = 400
+        val err = client.importTorrent(sampleTorrent) as Outcome.Failure
+        assertTrue((err.message ?: "").contains("Invalid torrent metadata"))
+
+        // Write redirect rejected
+        returnCode = 307
+        assertTrue(client.importTorrent(sampleTorrent) is Outcome.Failure)
+    }
+
+    @Test
+    fun listColaJobsParsesAllStatesProgressDetailAndTracks() = runTest {
+        val jobsJson = """
+            [
+              {"id":"j1","state":"queued","name":"A","progress":0.0,"tracks":[]},
+              {"id":"j2","state":"downloading","name":"B","progress":0.42,"tracks":[]},
+              {"id":"j3","state":"indexing","name":"C","progress":0.95,"tracks":[]},
+              {
+                "id":"j4",
+                "state":"ready",
+                "name":"D",
+                "progress":1.0,
+                "tracks":[{"id":"nd-song-99","title":"青花瓷","artist":"周杰伦"}]
+              },
+              {"id":"j5","state":"error","name":"E","progress":0.1,"detail":"Disk full","tracks":[]}
+            ]
+        """.trimIndent()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(jobsJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val store = mockk<BridgeConfigStore>()
+        every { store.current() } returns BridgeConfig("https://bridge.example.local:8765", "k", enabled = true)
+        val client = BridgeClient(mockHttp, json, store)
+
+        val jobs = (client.listColaJobs() as Outcome.Success).value
+        assertEquals(5, jobs.size)
+        assertTrue(jobs[0].isActive)
+        assertTrue(jobs[1].isActive)
+        assertEquals(0.42f, jobs[1].progress, 0.001f)
+        assertTrue(jobs[2].isActive)
+        assertTrue(jobs[3].isReady)
+        assertFalse(jobs[3].isActive)
+        assertEquals("nd-song-99", jobs[3].tracks.single().id)
+        assertEquals("青花瓷", jobs[3].tracks.single().title)
+        assertTrue(jobs[4].isError)
+        assertEquals("Disk full", jobs[4].detail)
+    }
+
+    @Test
+    fun torrentFileReaderValidatesBencodeAndEnforces4MiBLimit() {
+        val valid = "d4:infod4:name4:testee".toByteArray()
+        val ok = TorrentFileReader.readBounded(ByteArrayInputStream(valid)) as Outcome.Success
+        assertTrue(valid.contentEquals(ok.value))
+
+        assertTrue(TorrentFileReader.readBounded(ByteArrayInputStream(ByteArray(0))) is Outcome.Failure)
+        assertTrue(TorrentFileReader.readBounded(ByteArrayInputStream("not-a-torrent".toByteArray())) is Outcome.Failure)
+
+        val tooBig = ByteArray(TorrentFileReader.MAX_TORRENT_BYTES + 10).apply {
+            this[0] = 'd'.code.toByte()
+            this[lastIndex] = 'e'.code.toByte()
+        }
+        val limitFail = TorrentFileReader.readBounded(ByteArrayInputStream(tooBig)) as Outcome.Failure
+        assertTrue((limitFail.message ?: "").contains("4 MiB"))
+    }
 }

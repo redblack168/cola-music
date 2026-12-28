@@ -246,4 +246,59 @@ class SubsonicMultiFolderAndScanTest {
         val missingAlbum = repo.albumSongs("deleted-id") as Outcome.Failure
         assertTrue(missingAlbum.error is NoSuchElementException)
     }
+
+    @Test
+    fun songByIdCallsGetSongViewAndMapsFullNavidromeSongMetadata() = runTest {
+        val songJson = """
+            {
+              "subsonic-response": {
+                "status": "ok",
+                "version": "1.16.1",
+                "song": {
+                  "id": "nd-song-777",
+                  "title": "晴天",
+                  "album": "叶惠美",
+                  "albumId": "alb-77",
+                  "artist": "周杰伦",
+                  "artistId": "art-7",
+                  "duration": 269,
+                  "bitRate": 2840,
+                  "samplingRate": 96000,
+                  "bitDepth": 24,
+                  "channelCount": 2,
+                  "suffix": "flac",
+                  "contentType": "audio/flac",
+                  "size": 95432100
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString<SubsonicEnvelope<com.colamusic.core.network.dto.SongDetailResponse>>(songJson)
+
+        val api = mockk<SubsonicApi>()
+        val sessionStore = mockk<SessionStore>(relaxed = true)
+        val repo = SubsonicRepository(api, sessionStore, MusicFolderSelectionStore())
+        coEvery { api.getSong("nd-song-777") } returns parsed
+        coEvery { api.getSong("missing-song") } returns SubsonicEnvelope(
+            com.colamusic.core.network.dto.SongDetailResponse(
+                status = "failed",
+                version = "1.16.1",
+                error = SubsonicError(70, "Song not found"),
+            ),
+        )
+
+        val song = (repo.songById("nd-song-777") as Outcome.Success).value
+        assertEquals("nd-song-777", song.id)
+        assertEquals("晴天", song.title)
+        assertEquals("周杰伦", song.artist)
+        assertEquals("flac", song.suffix)
+        assertEquals(24, song.bitDepth)
+        assertEquals(96_000, song.sampleRate)
+        assertEquals(2, song.channelCount)
+        assertEquals(95_432_100L, song.size)
+        coVerify(exactly = 1) { api.getSong("nd-song-777") }
+
+        val missing = repo.songById("missing-song") as Outcome.Failure
+        assertTrue(missing.error is NoSuchElementException)
+    }
 }

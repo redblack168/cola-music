@@ -89,3 +89,11 @@ data class SongDto(
     val starred: String? = null,
     val path: String? = null,
 )
+
+@Serializable
+data class SongDetailResponse(
+    val status: String,
+    val version: String,
+    val song: SongDto? = null,
+    val error: SubsonicError? = null,
+)

@@ -112,6 +112,9 @@ class DispatchingMusicServerRepository @Inject constructor(
     override suspend fun albumSongs(albumId: String): Outcome<AlbumWithSongs> =
         active.albumSongs(albumId)
 
+    override suspend fun songById(songId: String): Outcome<Song> =
+        active.songById(songId)
+
     override suspend fun randomSongs(size: Int): Outcome<List<Song>> =
         active.randomSongs(size)
 

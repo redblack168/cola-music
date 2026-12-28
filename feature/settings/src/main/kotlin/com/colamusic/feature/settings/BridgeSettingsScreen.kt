@@ -230,7 +230,7 @@ fun BridgeSettingsScreen(
                         value = state.baseUrl,
                         onValueChange = vm::setBaseUrl,
                         label = { Text("Bridge 地址") },
-                        placeholder = { Text("http://192.168.1.10:8765") },
+                        placeholder = { Text("https://bridge.example.local:8765") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Uri,
@@ -339,8 +339,11 @@ fun BridgeSettingsScreen(
 
 @Composable
 private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
-    val isReadOnlyCatalog = status.version.startsWith("catalog-only", ignoreCase = true) ||
-        (status.ok && !status.qbittorrentOk && !status.navidromeOk)
+    val hasDownloadCapabilities = status.selectedDownload || status.manualImport
+    val isReadOnlyCatalog = !hasDownloadCapabilities && (
+        status.version.startsWith("catalog-only", ignoreCase = true) ||
+            (status.ok && !status.qbittorrentOk && !status.navidromeOk)
+        )
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -350,7 +353,7 @@ private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                "fnOS Bridge 状态",
+                "连接状态",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -364,6 +367,13 @@ private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
                     if (isReadOnlyCatalog) {
                         if (isNotEmpty()) append(" · ")
                         append("只读元数据模式（独立于正常 Navidrome 曲库登录）")
+                    } else if (hasDownloadCapabilities) {
+                        val caps = buildList {
+                            if (status.selectedDownload) add("选定下载")
+                            if (status.manualImport) add("备用文件导入")
+                        }
+                        if (isNotEmpty()) append(" · ")
+                        append("已启用：${caps.joinToString(" / ")}")
                     }
                 }.ifBlank { if (status.ok) "服务在线" else "服务响应异常" },
             )
@@ -371,19 +381,14 @@ private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
             if (!isReadOnlyCatalog && (status.qbittorrentOk || status.navidromeOk)) {
                 if (status.qbittorrentOk) {
                     StatusRow(
-                        label = "qBittorrent",
+                        label = "下载引擎",
                         ok = true,
-                        detail = buildString {
-                            append(status.qbittorrentVersion ?: "已连接")
-                            status.qbittorrentDefaultSavePath?.takeIf { it.isNotBlank() }?.let {
-                                append(" · 默认目录: $it")
-                            }
-                        },
+                        detail = status.qbittorrentVersion?.takeIf { it.isNotBlank() } ?: "已连接",
                     )
                 }
                 if (status.navidromeOk) {
                     StatusRow(
-                        label = "Bridge Navidrome 扫库",
+                        label = "曲库索引联动",
                         ok = true,
                         detail = "已连接",
                     )

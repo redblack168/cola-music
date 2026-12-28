@@ -20,9 +20,16 @@ data class BridgeStatusResponse(
     @SerialName("qbittorrent_ok") val qbittorrentOk: Boolean = false,
     @SerialName("qbittorrent_version") val qbittorrentVersion: String? = null,
     @SerialName("qbittorrent_default_save_path") val qbittorrentDefaultSavePath: String? = null,
+    @SerialName("music_destination") val musicDestination: String? = null,
     @SerialName("navidrome_ok") val navidromeOk: Boolean = false,
+    @SerialName("manual_import") val manualImport: Boolean = false,
+    @SerialName("selected_download") val selectedDownload: Boolean = false,
     val sites: List<BridgeSiteStatus> = emptyList(),
-)
+) {
+    val resolvedMusicDestination: String?
+        get() = musicDestination?.takeIf { it.isNotBlank() }
+            ?: qbittorrentDefaultSavePath?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class PtTorrentCandidate(
@@ -50,6 +57,7 @@ data class PtTorrentCandidate(
     @SerialName("download_hint") val downloadHint: String? = null,
     @SerialName("details_url") val detailsUrl: String? = null,
     @SerialName("is_recommended") val isRecommended: Boolean = false,
+    @SerialName("selection_id") val selectionId: String? = null,
 ) {
     val uniqueKey: String get() = "$siteId:$torrentId"
 }
@@ -61,6 +69,37 @@ data class PtSearchResponse(
     val recommended: PtTorrentCandidate? = null,
     val results: List<PtTorrentCandidate> = emptyList(),
     @SerialName("site_errors") val siteErrors: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class ColaTrackRef(
+    val id: String,
+    val title: String = "",
+    val artist: String? = null,
+)
+
+@Serializable
+data class ColaJob(
+    val id: String,
+    val state: String = "queued",
+    val name: String = "",
+    val progress: Float = 0f,
+    val detail: String? = null,
+    val tracks: List<ColaTrackRef> = emptyList(),
+) {
+    val isActive: Boolean
+        get() = state == "queued" || state == "downloading" || state == "indexing"
+
+    val isReady: Boolean
+        get() = state == "ready"
+
+    val isError: Boolean
+        get() = state == "error"
+}
+
+@Serializable
+internal data class ColaSelectRequest(
+    @SerialName("selection_id") val selectionId: String,
 )
 
 @Serializable

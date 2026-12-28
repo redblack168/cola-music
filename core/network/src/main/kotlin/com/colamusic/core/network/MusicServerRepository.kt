@@ -54,6 +54,9 @@ interface MusicServerRepository {
     suspend fun artistAlbums(artistId: String): Outcome<List<Album>>
     suspend fun albumSongs(albumId: String): Outcome<AlbumWithSongs>
 
+    suspend fun songById(songId: String): Outcome<com.colamusic.core.model.Song> =
+        Outcome.Failure(UnsupportedOperationException("songById unsupported"), "当前服务器不支持按曲目 ID 读取")
+
     suspend fun randomSongs(size: Int = 100): Outcome<List<com.colamusic.core.model.Song>>
     suspend fun search(query: String): Outcome<SearchResult>
 
