@@ -1,0 +1,93 @@
+"""Exercise the Android wire format without network, credentials, or a running queue."""
+import hashlib
+import io
+import ipaddress
+import json
+import threading
+from http.client import HTTPResponse
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import catalog
+from options import Picks, candidates
+from test_mobile import sample
+
+
+class Socket:
+    def __init__(self, request):
+        self.request = request
+        self.output = bytearray()
+
+    def makefile(self, *args):
+        return io.BytesIO(self.request)
+
+    def settimeout(self, *_):
+        pass
+
+    def sendall(self, data):
+        self.output.extend(data)
+
+
+class PhoneProtocol(TestCase):
+    def setUp(self):
+        self.queue = Mock()
+        self.queue.submit.return_value = dict(id="fixture", state="queued", name="fixture.wav",
+                                              progress=0, detail="", tracks=[])
+        self.queue.list.return_value = [self.queue.submit.return_value]
+        self.lookup = Mock()
+        self.lookup.search.return_value = dict(
+            query="fixture", results=candidates("mteam", [{"name": "fixture FLAC", "id": 27}]),
+            site_errors={"DIC Music": "sign-in required"})
+        setup = patch.multiple(catalog, create=True, queue=self.queue, picks=Picks(),
+                               sites=lambda: {"mteam": "test"}, searches=self.lookup,
+                               lan=ipaddress.ip_network("127.0.0.0/8"),
+                               writing=threading.BoundedSemaphore(1),
+                               expected=hashlib.sha256(b"fixture").hexdigest())
+        setup.start()
+        self.addCleanup(setup.stop)
+
+    def call(self, path, data=None, confirm=True, key="fixture", mime="application/json", origin=False):
+        method = "GET" if data is None else "POST"
+        lines = [f"{method} /api/v1/{path} HTTP/1.1", "Host: fixture", f"X-Bridge-Key: {key}",
+                 f"Content-Type: {mime}", f"Content-Length: {len(data or b'')}"]
+        if confirm:
+            lines.append("X-Cola-Confirm: 1")
+        if origin:
+            lines.append("Origin: https://example.invalid")
+        wire = Socket(("\r\n".join(lines) + "\r\n\r\n").encode() + (data or b""))
+        catalog.Catalog(wire, ("127.0.0.1", 6789), None)
+        response = HTTPResponse(Socket(bytes(wire.output)))
+        response.begin()
+        return response.status, json.loads(response.read())
+
+    def test_capabilities_selection_and_duplicate(self):
+        status, caps = self.call("status")
+        self.assertEqual(status, 200)
+        self.assertTrue(caps["manual_import"] and caps["selected_download"])
+        status, result = self.call("search?q=fixture")
+        self.assertEqual(status, 200)
+        self.assertIn("DIC Music", result["site_errors"])
+        selection = result["results"][0]["selection_id"]
+        self.assertNotIn("_release", str(result))
+        body = json.dumps({"selection_id": selection}).encode()
+        with patch("options.approved_metainfo", return_value=sample()) as resolve:
+            code, accepted = self.call("cola/select", body, mime="application/json; charset=utf-8")
+            self.assertEqual(code, 202)
+            self.assertEqual(self.call("cola/jobs"), (200, [accepted]))
+            self.assertEqual(self.call("cola/select", body)[0], 400)
+            resolve.assert_called_once_with("mteam", "27", "test")
+            self.queue.submit.assert_called_once_with(sample())
+
+    def test_reject_invalid_auth_confirmation_origin_and_type(self):
+        self.assertEqual(self.call("status", key="other")[0], 401)
+        self.assertEqual(self.call("cola/select", b"{}", confirm=False)[0], 403)
+        self.assertEqual(self.call("cola/select", b"{}", origin=True)[0], 403)
+        self.assertEqual(self.call("cola/import", sample())[0], 415)
+        self.assertEqual(self.call("cola/select", b"a"*513)[0], 413)
+        self.queue.submit.assert_not_called()
+
+    def test_import_and_unavailable_source(self):
+        self.assertEqual(self.call("cola/import", sample(), mime="application/x-bittorrent")[0], 202)
+        with patch.object(catalog, "queue", None):
+            self.assertFalse(self.call("status")[1]["selected_download"])
+            self.assertEqual(self.call("cola/select", b"{}")[0], 405)
