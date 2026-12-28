@@ -103,7 +103,6 @@ import com.colamusic.core.ui.SectionHeader
 import com.colamusic.core.ui.SongRowSkeleton
 import java.util.Locale
 
-private const val OFFICIAL_DIC_URL = "https://dicmusic.com/"
 private const val OFFICIAL_MTEAM_URL = "https://kp.m-team.cc/"
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -581,6 +580,7 @@ fun SearchScreen(
                 if (state.ptSearched && !state.ptBusy && state.ptError == null && state.ptResults.isNotEmpty()) {
                     val visibleResults = state.visiblePtResults
                     val selectedIds = state.selectedSelectionIds
+                    val selectedReleaseKeys = state.selectedReleaseKeys
                     item(key = "sec-pt-results") {
                         SectionHeader(
                             if (state.hiddenPtResultCount > 0 && !state.ptShowAllResults) {
@@ -619,7 +619,9 @@ fun SearchScreen(
                     items(visibleResults, key = { "pt-${it.uniqueKey}" }) { candidate ->
                         val sid = candidate.selectionId?.trim()
                         val directEnabled = state.bridgeSelectedDownload && !sid.isNullOrBlank()
-                        val isSelected = directEnabled && sid in selectedIds
+                        val isSelected = directEnabled && (
+                            sid in selectedIds || candidate.stableReleaseKey in selectedReleaseKeys
+                            )
                         ExtendedCandidateCard(
                             candidate = candidate,
                             directDownloadEnabled = directEnabled,
@@ -1242,10 +1244,6 @@ private fun ExtendedSearchStatusCard(
     onPickAuthorizedFiles: () -> Unit,
     onOpenOfficialSite: (String) -> Unit,
 ) {
-    val hasSecondaryOptions = state.bridgeConfigured && (
-        state.bridgeManualImport || state.showDicBrowserHint || state.showMteamBrowserHint
-        )
-
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1367,57 +1365,70 @@ private fun ExtendedSearchStatusCard(
                 }
             }
 
-            // Secondary fallback options (kept out of primary listener flow unless expanded)
-            if (hasSecondaryOptions) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onToggleSecondary)
-                        .padding(top = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+            // Secondary options (always available independently of site_errors; compact under 更多选项)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleSecondary)
+                    .padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "更多选项（手动选择文件 / 官方浏览器备用）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    if (secondaryOptionsOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (secondaryOptionsOpen) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "更多选项",
-                        style = MaterialTheme.typography.labelMedium,
+                        "若服务端尚未登录对应站点，可在手机浏览器打开 DIC Music 并保存已授权种子，再点「选择文件」从系统「文件」导入或直接分享到 Cola。",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
                     )
-                    Icon(
-                        if (secondaryOptionsOpen) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                if (secondaryOptionsOpen) {
+                    val dicSearchUrl = remember(state.query) { DicBrowserUrls.searchUrl(state.query) }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (state.bridgeManualImport) {
-                            OutlinedButton(
-                                onClick = onPickAuthorizedFiles,
-                                enabled = !state.torrentImportBusy,
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("选择已授权文件", style = MaterialTheme.typography.labelMedium)
-                            }
+                        FilledTonalButton(
+                            onClick = onPickAuthorizedFiles,
+                            enabled = state.bridgeConfigured && state.bridgeManualImport && !state.torrentImportBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("选择文件", style = MaterialTheme.typography.labelMedium)
                         }
-                        if (state.showDicBrowserHint) {
-                            OutlinedButton(
-                                onClick = { onOpenOfficialSite(OFFICIAL_DIC_URL) },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("打开 DIC Music 官网", style = MaterialTheme.typography.labelMedium)
-                            }
+                        OutlinedButton(
+                            onClick = { onOpenOfficialSite(DicBrowserUrls.LOGIN_URL) },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("DIC 登录", style = MaterialTheme.typography.labelMedium)
                         }
-                        if (state.showMteamBrowserHint) {
+                        OutlinedButton(
+                            onClick = { dicSearchUrl?.let(onOpenOfficialSite) },
+                            enabled = dicSearchUrl != null,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("DIC 站内搜索", style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (state.bridgeConfigured && state.showMteamBrowserHint) {
                             OutlinedButton(
                                 onClick = { onOpenOfficialSite(OFFICIAL_MTEAM_URL) },
                                 shape = RoundedCornerShape(10.dp),
@@ -1843,7 +1854,7 @@ private fun resolveDisplayName(context: Context, uri: Uri, fallback: String): St
 }
 
 private fun openSafeBrowserUrl(context: Context, url: String) {
-    if (url != OFFICIAL_DIC_URL && url != OFFICIAL_MTEAM_URL) return
+    if (!DicBrowserUrls.isAllowedUrl(url) && url != OFFICIAL_MTEAM_URL) return
     runCatching {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)

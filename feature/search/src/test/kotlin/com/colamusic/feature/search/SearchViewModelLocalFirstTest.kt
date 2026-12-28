@@ -20,7 +20,9 @@ import com.colamusic.core.network.bridge.ColaJob
 import com.colamusic.core.network.bridge.ColaTrackRef
 import com.colamusic.core.network.bridge.PtSearchResponse
 import com.colamusic.core.network.bridge.PtTorrentCandidate
+import com.colamusic.core.network.bridge.StagedTorrentFile
 import com.colamusic.core.network.bridge.TorrentFileReader
+import com.colamusic.core.network.bridge.TorrentHandoffInbox
 import java.io.ByteArrayInputStream
 import com.colamusic.core.player.PlayerController
 import com.colamusic.core.player.StreamPolicy
@@ -65,6 +67,7 @@ class SearchViewModelLocalFirstTest {
     private lateinit var streamPolicy: StreamPolicy
     private lateinit var bridgeClient: BridgeClient
     private lateinit var bridgeConfigStore: BridgeConfigStore
+    private lateinit var torrentHandoffInbox: TorrentHandoffInbox
 
     @Before
     fun setUp() {
@@ -79,6 +82,7 @@ class SearchViewModelLocalFirstTest {
         streamPolicy = mockk(relaxed = true)
         bridgeClient = mockk(relaxed = true)
         bridgeConfigStore = mockk(relaxed = true)
+        torrentHandoffInbox = TorrentHandoffInbox()
 
         every { repo.selectedMusicFolderId } returns MutableStateFlow(null)
         every { history.recent } returns MutableStateFlow(emptyList())
@@ -106,6 +110,7 @@ class SearchViewModelLocalFirstTest {
         streamPolicy = streamPolicy,
         bridgeClient = bridgeClient,
         bridgeConfigStore = bridgeConfigStore,
+        torrentHandoffInbox = torrentHandoffInbox,
         ioDispatcher = testDispatcher,
         defaultDispatcher = testDispatcher,
     )
@@ -898,5 +903,132 @@ class SearchViewModelLocalFirstTest {
         assertTrue(openedPlayer)
         coVerify(exactly = 1) { repo.songById("nd-song-55") }
         verify(exactly = 1) { controller.play(actualSong) }
+    }
+
+    @Test
+    fun dicBrowserUrlsEncodeQueryProperlyAndAllowOnlyOfficialLoginOrSearch() {
+        assertEquals("https://dicmusic.com/login.php", DicBrowserUrls.LOGIN_URL)
+        assertTrue(DicBrowserUrls.isAllowedUrl("https://dicmusic.com/login.php"))
+        assertNull(DicBrowserUrls.searchUrl("   "))
+
+        val encoded = DicBrowserUrls.searchUrl("周杰伦 晴天 & Live")!!
+        assertTrue(encoded.startsWith("https://dicmusic.com/torrents.php?searchstr="))
+        assertTrue(encoded.contains("%E5%91%A8%E6%9D%B0%E4%BC%A6"))
+        assertTrue(encoded.contains("%26"))
+        assertTrue(DicBrowserUrls.isAllowedUrl(encoded))
+
+        assertFalse(DicBrowserUrls.isAllowedUrl("https://dicmusic.com/torrents.php?searchstr="))
+        assertFalse(DicBrowserUrls.isAllowedUrl("https://evil.example/torrents.php?searchstr=a"))
+        assertFalse(DicBrowserUrls.isAllowedUrl("https://user@dicmusic.com/login.php"))
+    }
+
+    @Test
+    fun phoneOnlyDicInStatusIsFriendlyWithoutAuthFailureAndReSearchReplacesStaleSelectionToken() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.1",
+                manualImport = true,
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("1ptba", "1PTBA", enabled = true, ok = true),
+                    BridgeSiteStatus("52pt", "52PT", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = false, ok = false, message = ""),
+                ),
+            ),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val firstReleaseOldToken = PtTorrentCandidate("mteam", "M-Team", "t-100", "叶惠美 24bit", qualityBadge = "24bit FLAC", selectionId = "sel-old-1")
+        val otherSiteRelease = PtTorrentCandidate("1ptba", "1PTBA", "t-200", "范特西 FLAC", qualityBadge = "FLAC", selectionId = "sel-1ptba-2")
+        val firstReleaseNewToken = PtTorrentCandidate("mteam", "M-Team", "t-100", "叶惠美 24bit", qualityBadge = "24bit FLAC", selectionId = "sel-new-99")
+
+        coEvery { bridgeClient.search("叶惠美") } returnsMany listOf(
+            Outcome.Success(PtSearchResponse(query = "叶惠美", results = listOf(firstReleaseOldToken))),
+            Outcome.Success(PtSearchResponse(query = "叶惠美", results = listOf(firstReleaseNewToken))),
+        )
+        coEvery { bridgeClient.search("范特西") } returns Outcome.Success(
+            PtSearchResponse(query = "范特西", results = listOf(otherSiteRelease)),
+        )
+        coEvery { bridgeClient.selectDownload(any()) } returns Outcome.Success(
+            ColaJob(id = "j-ok", state = "queued", name = "OK", progress = 0f),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+        // DIC with enabled==false -> friendly phone-only backup (no red error)
+        assertTrue(vm.state.value.bridgeDicPhoneOnly)
+        assertFalse(vm.state.value.bridgeDicAuthFailed)
+
+        // Search 1 + Search 2 collect 2 items
+        vm.updateQuery("叶惠美")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        vm.updateQuery("范特西")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        assertEquals(listOf("sel-old-1", "sel-1ptba-2"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // Service restarts -> user re-searches "叶惠美" -> stale token sel-old-1 MUST be replaced in-place by sel-new-99 without duplicate!
+        vm.updateQuery("叶惠美")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        assertEquals(listOf("sel-new-99", "sel-1ptba-2"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // Single confirmation submits refreshed token sel-new-99 (never stale sel-old-1) + preserved 1PTBA item
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+        coVerify(exactly = 0) { bridgeClient.selectDownload("sel-old-1") }
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-new-99") }
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-1ptba-2") }
+    }
+
+    @Test
+    fun incomingTorrentHandoffInboxStagesOnceForManualConfirmationAndDoesNotDuplicateOnVmRecreation() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.1", manualImport = true, selectedDownload = true),
+        )
+        coEvery { bridgeClient.importTorrent(any()) } returns Outcome.Success(
+            ColaJob(id = "imp-handoff", state = "queued", name = "dic.torrent", progress = 0f),
+        )
+
+        val validBytes = "d4:infod4:name3:dicee".toByteArray()
+        torrentHandoffInbox.publish(
+            files = listOf(StagedTorrentFile("dic.torrent", validBytes.size.toLong(), validBytes)),
+            errors = emptyList(),
+        )
+
+        // Cold-start VM consumes inbox and stages for explicit confirmation (NEVER auto-submits)
+        val vm1 = createVm()
+        advanceUntilIdle()
+        assertTrue(vm1.state.value.ptPanelOpen)
+        assertEquals(listOf("dic.torrent"), vm1.state.value.pendingTorrentImports.map { it.fileName })
+        assertNull(torrentHandoffInbox.pending.value)
+        coVerify(exactly = 0) { bridgeClient.importTorrent(any()) }
+
+        // Recreated VM sees empty inbox -> zero duplicate staging!
+        val vm2 = createVm()
+        advanceUntilIdle()
+        assertTrue(vm2.state.value.pendingTorrentImports.isEmpty())
+
+        // Explicit confirm submits once
+        vm1.confirmTorrentImports()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { bridgeClient.importTorrent(any()) }
+        assertEquals(listOf("imp-handoff"), vm1.state.value.colaJobs.map { it.id })
+        assertNull(vm1.state.value.fnosActionError)
     }
 }

@@ -24,7 +24,10 @@ import com.colamusic.core.network.bridge.BridgeConfigStore
 import com.colamusic.core.network.bridge.ColaJob
 import com.colamusic.core.network.bridge.ColaTrackRef
 import com.colamusic.core.network.bridge.PtTorrentCandidate
+import com.colamusic.core.network.bridge.StagedTorrentFile
 import com.colamusic.core.network.bridge.TorrentFileReader
+import com.colamusic.core.network.bridge.TorrentHandoffBatch
+import com.colamusic.core.network.bridge.TorrentHandoffInbox
 import com.colamusic.core.network.scanAndWait
 import com.colamusic.core.player.PlayerController
 import com.colamusic.core.player.StreamPolicy
@@ -39,6 +42,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -62,6 +66,7 @@ class SearchViewModel @Inject constructor(
     private val streamPolicy: StreamPolicy,
     private val bridgeClient: BridgeClient,
     private val bridgeConfigStore: BridgeConfigStore,
+    private val torrentHandoffInbox: TorrentHandoffInbox,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
@@ -94,6 +99,7 @@ class SearchViewModel @Inject constructor(
                         bridgeManualImport = false,
                         bridgeSelectedDownload = false,
                         bridgeMusicDestination = null,
+                        bridgeDicPhoneOnly = false,
                         bridgeDicAuthFailed = false,
                         bridgeMteamAuthFailed = false,
                         selectedQueue = emptyList(),
@@ -107,6 +113,11 @@ class SearchViewModel @Inject constructor(
             }
         }.launchIn(viewModelScope)
 
+        torrentHandoffInbox.pending
+            .filterNotNull()
+            .onEach { batch -> handleIncomingTorrentHandoff(batch) }
+            .launchIn(viewModelScope)
+
         repo.selectedMusicFolderId
             .drop(1)
             .onEach {
@@ -114,6 +125,42 @@ class SearchViewModel @Inject constructor(
                 if (q.isNotBlank()) runSearch(q, immediateRemote = true)
             }
             .launchIn(viewModelScope)
+    }
+
+    private fun handleIncomingTorrentHandoff(batch: TorrentHandoffBatch) {
+        torrentHandoffInbox.consume(batch.id)
+        viewModelScope.launch {
+            if (!bridgeConfigStore.current().isConfigured) {
+                _state.update {
+                    it.copy(
+                        ptPanelOpen = true,
+                        pendingTorrentImports = emptyList(),
+                        fnosActionError = "请先在设置中连接服务端，再导入已选种子文件",
+                    )
+                }
+                return@launch
+            }
+            if (!capabilitiesLoaded) {
+                fetchCapabilitiesInternal()
+            }
+            if (!_state.value.bridgeManualImport) {
+                _state.update {
+                    it.copy(
+                        ptPanelOpen = true,
+                        pendingTorrentImports = emptyList(),
+                        fnosActionError = "当前服务端暂未启用文件导入",
+                    )
+                }
+                return@launch
+            }
+            _state.update { cur ->
+                cur.copy(
+                    ptPanelOpen = true,
+                    pendingTorrentImports = batch.files,
+                    fnosActionError = batch.errors.takeIf { it.isNotEmpty() }?.joinToString("；"),
+                )
+            }
+        }
     }
 
     fun coverUrl(coverArt: String?): String? = streamPolicy.coverArtUrl(coverArt, 160)
@@ -232,13 +279,16 @@ class SearchViewModel @Inject constructor(
             is Outcome.Success -> {
                 capabilitiesLoaded = true
                 val st = statusOut.value
-                val dicFailed = st.sites.any { it.id.equals("dic", ignoreCase = true) && !it.ok }
-                val mteamFailed = st.sites.any { it.id.equals("mteam", ignoreCase = true) && !it.ok }
+                val dicSite = st.sites.firstOrNull { it.id.equals("dic", ignoreCase = true) }
+                val dicPhoneOnly = dicSite?.isPhoneOnly == true
+                val dicFailed = dicSite != null && !dicSite.ok && !dicPhoneOnly
+                val mteamFailed = st.sites.any { it.id.equals("mteam", ignoreCase = true) && !it.ok && !it.isPhoneOnly }
                 _state.update { cur ->
                     cur.copy(
                         bridgeManualImport = st.manualImport,
                         bridgeSelectedDownload = st.selectedDownload,
                         bridgeMusicDestination = st.resolvedMusicDestination,
+                        bridgeDicPhoneOnly = dicPhoneOnly,
                         bridgeDicAuthFailed = dicFailed,
                         bridgeMteamAuthFailed = mteamFailed,
                     )
@@ -253,8 +303,8 @@ class SearchViewModel @Inject constructor(
     /**
      * Explicit user-triggered PT search (never auto-runs and never auto-submits downloads).
      * Preserves server rank; when `selected_download` is enabled and selectable items exist,
-     * preselects the best compatible lossless/high bit depth option into the user's reviewable
-     * selection list (requiring explicit confirmation before any submission).
+     * replaces stale `selection_id` tokens for matching releases already in the selection list
+     * and preselects the best compatible lossless/high bit depth option without duplicating.
      */
     fun searchPt() {
         val q = _state.value.query.trim()
@@ -312,13 +362,13 @@ class SearchViewModel @Inject constructor(
                     val canSelect = _state.value.bridgeSelectedDownload
                     val preselected = if (canSelect) pickDefaultSelection(data.results) else null
                     _state.update { cur ->
-                        val nextQueue = if (preselected != null) {
-                            val sid = preselected.selectionId?.trim().orEmpty()
-                            if (sid.isNotEmpty() && cur.selectedQueue.none { it.selectionId == sid }) {
-                                cur.selectedQueue + preselected.toSelectedItem(q)
-                            } else {
-                                cur.selectedQueue
-                            }
+                        val nextQueue = if (canSelect) {
+                            reconcileSelectionQueue(
+                                existing = cur.selectedQueue,
+                                freshResults = data.results,
+                                query = q,
+                                preselected = preselected,
+                            )
                         } else {
                             cur.selectedQueue
                         }
@@ -360,16 +410,18 @@ class SearchViewModel @Inject constructor(
     /**
      * Toggles a PT candidate in the cross-search selection list.
      * Strictly requires `bridgeSelectedDownload == true` AND a non-blank opaque `selection_id`.
-     * Never falls back to `torrentId` or legacy title digest.
+     * Matches by stable release identity as well as `selection_id` so re-searching after a
+     * backend restart never creates duplicates.
      */
     fun togglePtSelection(candidate: PtTorrentCandidate) {
         val cur = _state.value
         val sid = candidate.selectionId?.trim()
         if (!cur.bridgeSelectedDownload || sid.isNullOrBlank()) return
+        val rKey = candidate.stableReleaseKey
         _state.update { state ->
-            val exists = state.selectedQueue.any { it.selectionId == sid }
+            val exists = state.selectedQueue.any { it.selectionId == sid || it.releaseKey == rKey }
             val next = if (exists) {
-                state.selectedQueue.filterNot { it.selectionId == sid }
+                state.selectedQueue.filterNot { it.selectionId == sid || it.releaseKey == rKey }
             } else {
                 state.selectedQueue + candidate.toSelectedItem(state.query.trim())
             }
@@ -398,16 +450,19 @@ class SearchViewModel @Inject constructor(
         _state.update { it.copy(confirmingSelectedQueue = true, fnosActionError = null) }
     }
 
-    /** Convenience for per-result "下载到 fnOS": ensures the item is selected and opens confirmation. */
+    /** Convenience for per-result download button: ensures the release is selected (refreshing stale token) and opens confirmation. */
     fun requestSingleSelectDownload(candidate: PtTorrentCandidate) {
         val cur = _state.value
         val sid = candidate.selectionId?.trim()
         if (!cur.bridgeSelectedDownload || sid.isNullOrBlank() || cur.selectedSubmitBusy) return
+        val rKey = candidate.stableReleaseKey
         _state.update { state ->
-            val next = if (state.selectedQueue.any { it.selectionId == sid }) {
-                state.selectedQueue
+            val freshItem = candidate.toSelectedItem(state.query.trim())
+            val idx = state.selectedQueue.indexOfFirst { it.selectionId == sid || it.releaseKey == rKey }
+            val next = if (idx >= 0) {
+                state.selectedQueue.toMutableList().apply { set(idx, freshItem) }
             } else {
-                state.selectedQueue + candidate.toSelectedItem(state.query.trim())
+                state.selectedQueue + freshItem
             }
             state.copy(
                 selectedQueue = next,
@@ -425,7 +480,7 @@ class SearchViewModel @Inject constructor(
      * Sequentially submits each selected `selection_id` via `POST /api/v1/cola/select`
      * after ONE explicit user confirmation. Immediately removes each succeeded item from
      * `selectedQueue` so completed items are never blindly repeated, and summarizes per-item
-     * successes and failures.
+     * successes and failures concisely without duplicating error banners.
      */
     fun confirmSubmitSelectedQueue() {
         val cur = _state.value
@@ -466,23 +521,23 @@ class SearchViewModel @Inject constructor(
             }
 
             val summary = BatchSubmitSummary(succeededNames = succeeded, failures = failures)
-            val banner = buildBatchBanner(succeeded.size, failures.size, actionVerb = "提交")
+            val banner = if (succeeded.isNotEmpty()) {
+                buildBatchBanner(succeeded.size, failures.size, actionVerb = "提交")
+            } else null
             _state.update { state ->
                 state.copy(
                     selectedSubmitBusy = false,
                     lastBatchSummary = summary,
                     colaTasksOpen = if (succeeded.isNotEmpty()) true else state.colaTasksOpen,
                     actionBanner = banner,
-                    fnosActionError = if (succeeded.isEmpty() && failures.isNotEmpty()) {
-                        failures.joinToString("；") { "${it.first}: ${it.second}" }
-                    } else null,
+                    fnosActionError = null,
                 )
             }
         }
     }
 
     // ------------------------------------------------------------------
-    // Secondary fallback: Multi-file manual .torrent import (4 MiB cap)
+    // Manual .torrent file import (4 MiB per file cap, multi-pick or handoff)
     // ------------------------------------------------------------------
 
     fun inspectTorrentUris(items: List<Pair<Uri, String>>) {
@@ -616,16 +671,17 @@ class SearchViewModel @Inject constructor(
             }
 
             val summary = BatchSubmitSummary(succeededNames = succeeded, failures = failures)
+            val banner = if (succeeded.isNotEmpty()) {
+                buildBatchBanner(succeeded.size, failures.size, actionVerb = "加入下载")
+            } else null
             _state.update { state ->
                 state.copy(
                     torrentImportBusy = false,
                     pendingTorrentImports = emptyList(),
                     lastBatchSummary = summary,
                     colaTasksOpen = if (succeeded.isNotEmpty()) true else state.colaTasksOpen,
-                    actionBanner = buildBatchBanner(succeeded.size, failures.size, actionVerb = "加入下载"),
-                    fnosActionError = if (failures.isNotEmpty()) {
-                        failures.joinToString("；") { "${it.first}: ${it.second}" }
-                    } else null,
+                    actionBanner = banner,
+                    fnosActionError = null,
                 )
             }
         }
@@ -1039,6 +1095,41 @@ class SearchViewModel @Inject constructor(
             }
         }
 
+        internal fun reconcileSelectionQueue(
+            existing: List<SelectedPtItem>,
+            freshResults: List<PtTorrentCandidate>,
+            query: String,
+            preselected: PtTorrentCandidate?,
+        ): List<SelectedPtItem> {
+            val freshByRelease = LinkedHashMap<String, PtTorrentCandidate>(freshResults.size)
+            for (c in freshResults) {
+                if (!c.selectionId.isNullOrBlank()) {
+                    freshByRelease.putIfAbsent(c.stableReleaseKey, c)
+                }
+            }
+            val seenReleaseKeys = HashSet<String>(existing.size + 1)
+            val reconciled = ArrayList<SelectedPtItem>(existing.size + 1)
+            for (item in existing) {
+                val refreshed = freshByRelease[item.releaseKey]
+                val nextItem = if (refreshed != null) {
+                    refreshed.toSelectedItem(query.ifBlank { item.searchQuery })
+                } else {
+                    item
+                }
+                if (seenReleaseKeys.add(nextItem.releaseKey)) {
+                    reconciled.add(nextItem)
+                }
+            }
+            val preSid = preselected?.selectionId?.trim()
+            if (preselected != null && !preSid.isNullOrEmpty()) {
+                val key = preselected.stableReleaseKey
+                if (seenReleaseKeys.add(key) && reconciled.none { it.selectionId == preSid }) {
+                    reconciled.add(preselected.toSelectedItem(query))
+                }
+            }
+            return reconciled
+        }
+
         internal fun upsertColaJob(existing: List<ColaJob>, incoming: ColaJob): List<ColaJob> {
             val filtered = existing.filterNot { it.id == incoming.id }
             return listOf(incoming) + filtered
@@ -1046,7 +1137,7 @@ class SearchViewModel @Inject constructor(
 
         private fun buildBatchBanner(succeeded: Int, failed: Int, actionVerb: String): String = when {
             succeeded > 0 && failed == 0 -> "已${actionVerb} $succeeded 项，正在下载队列中"
-            succeeded > 0 && failed > 0 -> "已${actionVerb} $succeeded 项，失败 $failed 项（已完成项不会重复提交）"
+            succeeded > 0 && failed > 0 -> "已${actionVerb} $succeeded 项，另有 $failed 项失败（已完成项不会重复提交）"
             failed > 0 -> "${actionVerb}失败（共 $failed 项）"
             else -> ""
         }
@@ -1072,6 +1163,7 @@ class SearchViewModel @Inject constructor(
 
 data class SelectedPtItem(
     val selectionId: String,
+    val releaseKey: String,
     val title: String,
     val siteName: String,
     val qualityBadge: String,
@@ -1079,13 +1171,7 @@ data class SelectedPtItem(
     val searchQuery: String,
 )
 
-class PendingTorrentFile(
-    val fileName: String,
-    val sizeBytes: Long,
-    val bytes: ByteArray,
-) {
-    override fun toString(): String = "PendingTorrentFile(fileName=$fileName, sizeBytes=$sizeBytes)"
-}
+typealias PendingTorrentFile = StagedTorrentFile
 
 data class BatchSubmitSummary(
     val succeededNames: List<String>,
@@ -1105,11 +1191,12 @@ data class SearchState(
     val remoteResult: SearchResult = SearchResult.Empty,
     val result: SearchResult = SearchResult.Empty,
     val rankedSongs: List<RankedSongGroup> = emptyList(),
-    // Explicit manual PT search & user-confirmed fnOS workflow (never auto-runs / auto-submits)
+    // Explicit manual extended search & user-confirmed workflow (never auto-runs / auto-submits)
     val bridgeConfigured: Boolean = false,
     val bridgeManualImport: Boolean = false,
     val bridgeSelectedDownload: Boolean = false,
     val bridgeMusicDestination: String? = null,
+    val bridgeDicPhoneOnly: Boolean = false,
     val bridgeDicAuthFailed: Boolean = false,
     val bridgeMteamAuthFailed: Boolean = false,
     val ptPanelOpen: Boolean = false,
@@ -1126,11 +1213,11 @@ data class SearchState(
     val confirmingSelectedQueue: Boolean = false,
     val selectedSubmitBusy: Boolean = false,
     val lastBatchSummary: BatchSubmitSummary? = null,
-    // Secondary fallback: staged local .torrent file(s) awaiting explicit confirmation
+    // Staged local .torrent file(s) from picker or Open/Share handoff awaiting explicit confirmation
     val pendingTorrentImports: List<PendingTorrentFile> = emptyList(),
     val torrentImportBusy: Boolean = false,
     val fnosActionError: String? = null,
-    // Accessible fnOS tasks (GET /api/v1/cola/jobs)
+    // Accessible download tasks (GET /api/v1/cola/jobs)
     val colaTasksOpen: Boolean = false,
     val colaJobs: List<ColaJob> = emptyList(),
     val colaJobsLoading: Boolean = false,
@@ -1152,6 +1239,9 @@ data class SearchState(
 
     val selectedSelectionIds: Set<String>
         get() = selectedQueue.mapTo(HashSet()) { it.selectionId }
+
+    val selectedReleaseKeys: Set<String>
+        get() = selectedQueue.mapTo(HashSet()) { it.releaseKey }
 
     val showDicBrowserHint: Boolean
         get() = ptSiteErrors.keys.any { it.equals("dic", ignoreCase = true) } || bridgeDicAuthFailed
@@ -1193,6 +1283,7 @@ data class SearchState(
 
 private fun PtTorrentCandidate.toSelectedItem(query: String): SelectedPtItem = SelectedPtItem(
     selectionId = selectionId!!.trim(),
+    releaseKey = stableReleaseKey,
     title = title,
     siteName = siteName,
     qualityBadge = qualityBadge,

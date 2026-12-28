@@ -217,13 +217,11 @@ class BridgeClient @Inject constructor(
                 if (!ok) {
                     val detail = runCatching { json.decodeFromString<BridgeErrorBody>(raw).detail }
                         .getOrNull()
+                        ?.trim()
                         ?.takeIf { it.isNotBlank() }
-                    val msg = detail ?: "HTTP ${resp.code}"
                     when (resp.code) {
-                        401, 403 -> throw IllegalStateException("Bridge 认证失败：$msg")
-                        404, 405 -> throw IOException(detail ?: "当前服务端版本暂不支持该接口 (HTTP ${resp.code})")
-                        503 -> throw IOException(detail ?: "PT 站点凭据未配置或服务暂不可用 (HTTP 503)")
-                        else -> throw IOException("Bridge 请求失败：$msg")
+                        401, 403 -> throw IllegalStateException(formatBridgeError(resp.code, detail))
+                        else -> throw IOException(formatBridgeError(resp.code, detail))
                     }
                 }
                 decode(raw)
@@ -302,6 +300,28 @@ class BridgeClient @Inject constructor(
         private const val MAX_REDIRECT_HOPS = 3
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val ACCEPTED_WRITE_CODES = setOf(200, 202)
+
+        internal fun formatBridgeError(code: Int, detail: String?): String {
+            val clean = detail?.trim()?.takeIf { it.isNotEmpty() }
+            if (clean != null) {
+                val trimmed = if (clean.length > 140) clean.take(140) + "…" else clean
+                return when (code) {
+                    401, 403 -> if (trimmed.contains("认证") || trimmed.contains("auth", ignoreCase = true)) {
+                        trimmed
+                    } else {
+                        "认证失败：$trimmed"
+                    }
+                    else -> trimmed
+                }
+            }
+            return when (code) {
+                401, 403 -> "连接认证失败 (HTTP $code)"
+                404, 405 -> "当前服务端版本暂不支持该接口 (HTTP $code)"
+                409, 410 -> "选项已过期，请重新搜索 (HTTP $code)"
+                503 -> "服务暂不可用 (HTTP 503)"
+                else -> "请求失败 (HTTP $code)"
+            }
+        }
 
         internal fun isAllowedRedirect(origin: HttpUrl, target: HttpUrl): Boolean {
             if (target.scheme != "http" && target.scheme != "https") return false
