@@ -17,8 +17,11 @@ import dagger.assisted.AssistedInject
  * Pages through `getAlbumList2?type=alphabeticalByName` and populates the
  * local cached_albums + album_search (FTS4) tables with normalized fields.
  *
- * Runs off the main thread via WorkManager; triggered on login and periodically.
- * On failure, the worker retries with backoff (WorkManager default).
+ * Designed for large Navidrome libraries (>24,000 tracks / thousands of albums):
+ *   - Streams pages of [PAGE_SIZE] (500) directly into Room transactions so memory stays bounded.
+ *   - Guards against pagination drift / duplicate overlaps during live Navidrome scans.
+ *   - Prunes deleted/missing albums only after a complete all-folders sync, and never wipes
+ *     a non-empty cache on a transient empty page without verifying the server is truly empty.
  */
 @HiltWorker
 class AlbumSyncWorker @AssistedInject constructor(
@@ -33,9 +36,10 @@ class AlbumSyncWorker @AssistedInject constructor(
         val appContext = applicationContext
         val syncingAllFolders = repo.selectedMusicFolderId.value == null
         var offset = 0
-        var total = 0
+        var pagesFetched = 0
         val syncedIds = LinkedHashSet<String>()
-        while (true) {
+
+        while (pagesFetched < MAX_PAGES) {
             val page = repo.allAlbumsByName(PAGE_SIZE, offset)
             val items = when (page) {
                 is Outcome.Success -> page.value
@@ -45,8 +49,12 @@ class AlbumSyncWorker @AssistedInject constructor(
                 }
             }
             if (items.isEmpty()) break
+            pagesFetched += 1
+
+            val validItems = items.filter { it.id.isNotBlank() }
+            val beforeCount = syncedIds.size
             val now = System.currentTimeMillis()
-            val entities = items.map { a ->
+            val entities = validItems.map { a ->
                 syncedIds += a.id
                 CachedAlbumEntity(
                     id = a.id,
@@ -63,20 +71,39 @@ class AlbumSyncWorker @AssistedInject constructor(
                     updatedAtMs = now,
                 )
             }
-            indexer.upsertBatch(entities)
-            total += items.size
+            if (entities.isNotEmpty()) {
+                indexer.upsertBatch(entities)
+            }
+            // Stop cleanly if server returned only duplicate IDs (e.g. offset clamping on some servers)
+            if (syncedIds.size == beforeCount) break
             if (items.size < PAGE_SIZE) break
             offset += items.size
         }
+
         if (syncingAllFolders) {
-            indexer.pruneStale(syncedIds)
+            if (syncedIds.isNotEmpty()) {
+                indexer.pruneStale(syncedIds)
+            } else {
+                // Guard against wiping a large local cache if the server returned an empty first page
+                // mid-restart/mid-scan: double-check with newest(1) before pruning.
+                val existing = runCatching { indexer.countCached() }.getOrDefault(0)
+                if (existing > 0) {
+                    val verify = repo.newest(size = 1, offset = 0)
+                    if (verify is Outcome.Success && verify.value.isEmpty()) {
+                        indexer.pruneStale(emptySet())
+                    } else {
+                        Logx.w("sync", "skipping pruneStale on transient empty album list (cached=$existing)")
+                    }
+                }
+            }
         }
-        Logx.i("sync", "album sync complete: $total albums indexed")
+        Logx.i("sync", "album sync complete: ${syncedIds.size} unique albums indexed across $pagesFetched pages")
         return Result.success()
     }
 
     companion object {
-        private const val PAGE_SIZE = 200
+        internal const val PAGE_SIZE = 500
+        private const val MAX_PAGES = 500
         const val UNIQUE_NAME = "cola.albumSync"
     }
 }

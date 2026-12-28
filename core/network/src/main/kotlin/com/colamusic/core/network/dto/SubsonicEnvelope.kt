@@ -73,4 +73,6 @@ data class ScanStatusResponse(
 data class ScanStatusBody(
     val scanning: Boolean = false,
     val count: Int? = null,
+    val folderCount: Int? = null,
+    val lastScan: String? = null,
 )

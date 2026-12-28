@@ -108,25 +108,30 @@ class SubsonicRepository @Inject constructor(
     }
 
     private fun checkOk(status: String, err: com.colamusic.core.network.dto.SubsonicError?, op: String) {
-        if (status != "ok") error(err?.message ?: "$op failed: $status")
+        if (status != "ok") {
+            if (err?.code == 70) {
+                throw NoSuchElementException(err.message.ifBlank { "$op: not found" })
+            }
+            error(err?.message ?: "$op failed: $status")
+        }
     }
 
     override suspend fun newest(size: Int, offset: Int): Outcome<List<Album>> = outcome {
         val r = api.getAlbumList2("newest", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "newest")
-        r.albumList2?.album.orEmpty().map { it.toDomain() }
+        r.albumList2?.album.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun recent(size: Int, offset: Int): Outcome<List<Album>> = outcome {
         val r = api.getAlbumList2("recent", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "recent")
-        r.albumList2?.album.orEmpty().map { it.toDomain() }
+        r.albumList2?.album.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun frequent(size: Int, offset: Int): Outcome<List<Album>> = outcome {
         val r = api.getAlbumList2("frequent", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "frequent")
-        r.albumList2?.album.orEmpty().map { it.toDomain() }
+        r.albumList2?.album.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun starred(): Outcome<SearchResult> = outcome {
@@ -134,16 +139,16 @@ class SubsonicRepository @Inject constructor(
         checkOk(r.status, r.error, "starred")
         val s = r.starred2
         SearchResult(
-            artists = s?.artist.orEmpty().map { it.toDomain() },
-            albums = s?.album.orEmpty().map { it.toDomain() },
-            songs = s?.song.orEmpty().map { it.toDomain() },
+            artists = s?.artist.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() },
+            albums = s?.album.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() },
+            songs = s?.song.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() },
         )
     }
 
     override suspend fun allAlbumsByName(size: Int, offset: Int): Outcome<List<Album>> = outcome {
         val r = api.getAlbumList2("alphabeticalByName", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "allAlbumsByName")
-        r.albumList2?.album.orEmpty().map { it.toDomain() }
+        r.albumList2?.album.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun artists(): Outcome<List<Artist>> = outcome {
@@ -151,26 +156,27 @@ class SubsonicRepository @Inject constructor(
         checkOk(r.status, r.error, "artists")
         r.artists?.index.orEmpty()
             .flatMap { it.artist }
+            .filter { it.id.isNotBlank() }
             .map { it.toDomain() }
     }
 
     override suspend fun artistAlbums(artistId: String): Outcome<List<Album>> = outcome {
         val r = api.getArtist(artistId).response
         checkOk(r.status, r.error, "artistAlbums")
-        r.artist?.album.orEmpty().map { it.toDomain() }
+        r.artist?.album.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun albumSongs(albumId: String): Outcome<AlbumWithSongs> = outcome {
         val r = api.getAlbum(albumId).response
         checkOk(r.status, r.error, "albumSongs")
-        val detail = r.album ?: error("Album $albumId not found")
+        val detail = r.album ?: throw NoSuchElementException("Album $albumId not found")
         detail.toDomain()
     }
 
     override suspend fun randomSongs(size: Int): Outcome<List<Song>> = outcome {
         val r = api.getRandomSongs(size = size, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "randomSongs")
-        r.randomSongs?.song.orEmpty().map { it.toDomain() }
+        r.randomSongs?.song.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun search(query: String): Outcome<SearchResult> = outcome {
@@ -178,22 +184,22 @@ class SubsonicRepository @Inject constructor(
         checkOk(r.status, r.error, "search")
         val s = r.searchResult3 ?: Search3Body()
         SearchResult(
-            artists = s.artist.map { it.toDomain() },
-            albums = s.album.map { it.toDomain() },
-            songs = s.song.map { it.toDomain() },
+            artists = s.artist.filter { it.id.isNotBlank() }.map { it.toDomain() },
+            albums = s.album.filter { it.id.isNotBlank() }.map { it.toDomain() },
+            songs = s.song.filter { it.id.isNotBlank() }.map { it.toDomain() },
         )
     }
 
     override suspend fun playlists(): Outcome<List<Playlist>> = outcome {
         val r = api.getPlaylists().response
         checkOk(r.status, r.error, "playlists")
-        r.playlists?.playlist.orEmpty().map { it.toDomain() }
+        r.playlists?.playlist.orEmpty().filter { it.id.isNotBlank() }.map { it.toDomain() }
     }
 
     override suspend fun playlist(id: String): Outcome<PlaylistWithSongs> = outcome {
         val r = api.getPlaylist(id).response
         checkOk(r.status, r.error, "playlist")
-        r.playlist?.toDomain() ?: error("Playlist $id not found")
+        r.playlist?.toDomain() ?: throw NoSuchElementException("Playlist $id not found")
     }
 
     override suspend fun createPlaylist(name: String, songIds: List<String>): Outcome<String> = outcome {
@@ -238,8 +244,13 @@ data class PlaylistWithSongs(val playlist: Playlist, val songs: List<Song>)
 
 private fun AlbumDto.toDomain(): Album = Album(
     id = id,
-    name = name ?: title ?: album ?: "(未知专辑)",
-    artist = artist ?: "(未知艺术家)",
+    name = name?.takeIf { it.isNotBlank() }
+        ?: title?.takeIf { it.isNotBlank() }
+        ?: album?.takeIf { it.isNotBlank() }
+        ?: "(未知专辑)",
+    artist = artist?.takeIf { it.isNotBlank() }
+        ?: displayArtist?.takeIf { it.isNotBlank() }
+        ?: "(未知艺术家)",
     artistId = artistId,
     year = year,
     genre = genre,
@@ -253,8 +264,12 @@ private fun AlbumDto.toDomain(): Album = Album(
 private fun AlbumDetailDto.toDomain(): AlbumWithSongs = AlbumWithSongs(
     album = Album(
         id = id,
-        name = name ?: "(未知专辑)",
-        artist = artist ?: "(未知艺术家)",
+        name = name?.takeIf { it.isNotBlank() }
+            ?: title?.takeIf { it.isNotBlank() }
+            ?: "(未知专辑)",
+        artist = artist?.takeIf { it.isNotBlank() }
+            ?: displayArtist?.takeIf { it.isNotBlank() }
+            ?: "(未知艺术家)",
         artistId = artistId,
         year = year,
         genre = genre,
@@ -262,41 +277,48 @@ private fun AlbumDetailDto.toDomain(): AlbumWithSongs = AlbumWithSongs(
         songCount = songCount,
         duration = duration,
     ),
-    songs = song.map { it.toDomain() },
+    songs = song.filter { it.id.isNotBlank() }.map { it.toDomain() },
 )
 
-private fun SongDto.toDomain(): Song = Song(
-    id = id,
-    title = title,
-    album = album,
-    albumId = albumId,
-    artist = artist,
-    artistId = artistId,
-    track = track,
-    disc = discNumber,
-    duration = duration,
-    bitRate = bitRate,
-    sampleRate = samplingRate,
-    bitDepth = bitDepth,
-    channelCount = channelCount,
-    contentType = contentType,
-    suffix = suffix,
-    size = size,
-    coverArt = coverArt,
-    starred = starred != null,
-    path = path,
-)
+private fun SongDto.toDomain(): Song {
+    val fallbackFromPath = path
+        ?.substringAfterLast('/')
+        ?.substringAfterLast('\\')
+        ?.substringBeforeLast('.')
+        ?.takeIf { it.isNotBlank() }
+    return Song(
+        id = id,
+        title = title?.takeIf { it.isNotBlank() } ?: fallbackFromPath ?: "(未知曲目)",
+        album = album?.takeIf { it.isNotBlank() },
+        albumId = albumId,
+        artist = artist?.takeIf { it.isNotBlank() } ?: displayArtist?.takeIf { it.isNotBlank() },
+        artistId = artistId,
+        track = track,
+        disc = discNumber,
+        duration = duration,
+        bitRate = bitRate,
+        sampleRate = samplingRate,
+        bitDepth = bitDepth,
+        channelCount = channelCount,
+        contentType = contentType,
+        suffix = suffix,
+        size = size,
+        coverArt = coverArt,
+        starred = starred != null,
+        path = path,
+    )
+}
 
 private fun ArtistDto.toDomain(): Artist = Artist(
     id = id,
-    name = name,
+    name = name?.takeIf { it.isNotBlank() } ?: "(未知艺术家)",
     albumCount = albumCount,
     coverArt = coverArt,
 )
 
 private fun PlaylistDto.toDomain(): Playlist = Playlist(
     id = id,
-    name = name,
+    name = name?.takeIf { it.isNotBlank() } ?: "(未命名歌单)",
     owner = owner,
     public = public,
     songCount = songCount,
@@ -308,11 +330,11 @@ private fun PlaylistDto.toDomain(): Playlist = Playlist(
 private fun PlaylistDetailDto.toDomain(): PlaylistWithSongs = PlaylistWithSongs(
     playlist = Playlist(
         id = id,
-        name = name,
+        name = name?.takeIf { it.isNotBlank() } ?: "(未命名歌单)",
         owner = owner,
         public = public,
         songCount = songCount,
         duration = duration,
     ),
-    songs = entry.map { it.toDomain() },
+    songs = entry.filter { it.id.isNotBlank() }.map { it.toDomain() },
 )

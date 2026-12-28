@@ -22,6 +22,9 @@ interface CachedAlbumDao {
     """)
     suspend fun searchNormalized(q: String): List<CachedAlbumEntity>
 
+    @Query("SELECT COUNT(*) FROM cached_albums")
+    suspend fun count(): Int
+
     @Query("SELECT id FROM cached_albums")
     suspend fun allIds(): List<String>
 

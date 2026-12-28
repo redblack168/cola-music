@@ -15,11 +15,12 @@ data class AlbumList2Body(val album: List<AlbumDto> = emptyList())
 
 @Serializable
 data class AlbumDto(
-    val id: String,
+    val id: String = "",
     val name: String? = null,
     val title: String? = null,
     val album: String? = null,
     val artist: String? = null,
+    val displayArtist: String? = null,
     val artistId: String? = null,
     val year: Int? = null,
     val genre: String? = null,
@@ -40,9 +41,11 @@ data class AlbumDetailResponse(
 
 @Serializable
 data class AlbumDetailDto(
-    val id: String,
+    val id: String = "",
     val name: String? = null,
+    val title: String? = null,
     val artist: String? = null,
+    val displayArtist: String? = null,
     val artistId: String? = null,
     val year: Int? = null,
     val genre: String? = null,
@@ -65,11 +68,12 @@ data class RandomSongsBody(val song: List<SongDto> = emptyList())
 
 @Serializable
 data class SongDto(
-    val id: String,
-    val title: String,
+    val id: String = "",
+    val title: String? = null,
     val album: String? = null,
     val albumId: String? = null,
     val artist: String? = null,
+    val displayArtist: String? = null,
     val artistId: String? = null,
     val track: Int? = null,
     val discNumber: Int? = null,

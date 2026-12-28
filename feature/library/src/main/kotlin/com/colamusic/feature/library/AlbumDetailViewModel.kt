@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.colamusic.core.common.Outcome
+import com.colamusic.core.database.search.AlbumSearchIndexer
 import com.colamusic.core.download.DownloadRepository
 import com.colamusic.core.download.DownloadScheduler
 import com.colamusic.core.model.Album
@@ -25,6 +26,7 @@ class AlbumDetailViewModel @Inject constructor(
     private val controller: PlayerController,
     private val downloadRepo: DownloadRepository,
     private val downloadScheduler: DownloadScheduler,
+    private val albumSearchIndexer: AlbumSearchIndexer,
 ) : ViewModel() {
 
     private val albumId: String = checkNotNull(savedStateHandle["albumId"]) {
@@ -52,8 +54,20 @@ class AlbumDetailViewModel @Inject constructor(
                         error = null,
                     )
                 }
-                is Outcome.Failure -> _state.update {
-                    it.copy(loading = false, error = outcome.message ?: "加载失败")
+                is Outcome.Failure -> {
+                    if (outcome.error is NoSuchElementException) {
+                        runCatching { albumSearchIndexer.deleteByIds(listOf(albumId)) }
+                        _state.update {
+                            it.copy(
+                                loading = false,
+                                error = "该专辑在曲库中已不存在或已移动，已从本地缓存移除。",
+                            )
+                        }
+                    } else {
+                        _state.update {
+                            it.copy(loading = false, error = outcome.message ?: "加载失败")
+                        }
+                    }
                 }
             }
         }

@@ -158,4 +158,92 @@ class SubsonicMultiFolderAndScanTest {
         assertFalse(nonAdmin.scanning)
         assertFalse(nonAdmin.supported)
     }
+
+    @Test
+    fun navidrome0612HandlesMissingTagsDisplayArtistMultiplePhysicalPathsAndCode70() = runTest {
+        val searchJson = """
+            {
+              "subsonic-response": {
+                "status": "ok",
+                "version": "1.16.1",
+                "type": "navidrome",
+                "serverVersion": "0.61.2",
+                "openSubsonic": true,
+                "searchResult3": {
+                  "song": [
+                    {
+                      "id": "t-1",
+                      "displayArtist": "周杰伦",
+                      "path": "folderA/周杰伦/01 晴天.flac",
+                      "suffix": "flac",
+                      "bitDepth": 24,
+                      "samplingRate": 96000
+                    },
+                    {
+                      "id": "t-2",
+                      "title": "晴天",
+                      "artist": "周杰伦",
+                      "path": "folderB/downloads/qingtian.mp3",
+                      "suffix": "mp3",
+                      "bitRate": 320
+                    },
+                    {
+                      "id": "",
+                      "title": "broken-entry"
+                    }
+                  ],
+                  "album": [
+                    {"id": "a-1", "title": "叶惠美", "displayArtist": "周杰伦"},
+                    {"id": "", "name": "missing-id"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val scanJson = """
+            {
+              "subsonic-response": {
+                "status": "ok",
+                "version": "1.16.1",
+                "scanStatus": {
+                  "scanning": false,
+                  "count": 24860,
+                  "folderCount": 1950,
+                  "lastScan": "2026-12-28T08:00:00Z"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsedSearch = json.decodeFromString<SubsonicEnvelope<Search3Response>>(searchJson)
+        val parsedScan = json.decodeFromString<SubsonicEnvelope<ScanStatusResponse>>(scanJson)
+        assertEquals(24860, parsedScan.response.scanStatus?.count)
+        assertEquals(1950, parsedScan.response.scanStatus?.folderCount)
+
+        val api = mockk<SubsonicApi>()
+        val sessionStore = mockk<SessionStore>(relaxed = true)
+        val repo = SubsonicRepository(api, sessionStore, MusicFolderSelectionStore())
+        coEvery { api.search3("晴天", any(), any(), any(), null) } returns parsedSearch
+        coEvery { api.getAlbum("deleted-id") } returns SubsonicEnvelope(
+            com.colamusic.core.network.dto.AlbumDetailResponse(
+                status = "failed",
+                version = "1.16.1",
+                error = SubsonicError(70, "Requested data was not found"),
+            )
+        )
+
+        val res = (repo.search("晴天") as Outcome.Success).value
+        // Broken blank-ID items skipped; missing title fell back to filename from physical path
+        assertEquals(2, res.songs.size)
+        assertEquals("01 晴天", res.songs[0].title)
+        assertEquals("周杰伦", res.songs[0].artist)
+        assertEquals("folderA/周杰伦/01 晴天.flac", res.songs[0].path)
+        assertEquals("folderB/downloads/qingtian.mp3", res.songs[1].path)
+        assertEquals(1, res.albums.size)
+        assertEquals("叶惠美", res.albums[0].name)
+        assertEquals("周杰伦", res.albums[0].artist)
+
+        val missingAlbum = repo.albumSongs("deleted-id") as Outcome.Failure
+        assertTrue(missingAlbum.error is NoSuchElementException)
+    }
 }

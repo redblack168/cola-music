@@ -45,8 +45,8 @@ data class PlaylistsBody(val playlist: List<PlaylistDto> = emptyList())
 
 @Serializable
 data class PlaylistDto(
-    val id: String,
-    val name: String,
+    val id: String = "",
+    val name: String? = null,
     val owner: String? = null,
     val public: Boolean = false,
     val songCount: Int = 0,
@@ -65,8 +65,8 @@ data class PlaylistDetailResponse(
 
 @Serializable
 data class PlaylistDetailDto(
-    val id: String,
-    val name: String,
+    val id: String = "",
+    val name: String? = null,
     val owner: String? = null,
     val public: Boolean = false,
     val songCount: Int = 0,

@@ -14,12 +14,12 @@ data class ArtistsResponse(
 data class ArtistsBody(val index: List<ArtistIndex> = emptyList())
 
 @Serializable
-data class ArtistIndex(val name: String, val artist: List<ArtistDto> = emptyList())
+data class ArtistIndex(val name: String = "", val artist: List<ArtistDto> = emptyList())
 
 @Serializable
 data class ArtistDto(
-    val id: String,
-    val name: String,
+    val id: String = "",
+    val name: String? = null,
     val albumCount: Int = 0,
     val coverArt: String? = null,
     val starred: String? = null,
@@ -35,8 +35,8 @@ data class ArtistDetailResponse(
 
 @Serializable
 data class ArtistDetailDto(
-    val id: String,
-    val name: String,
+    val id: String = "",
+    val name: String? = null,
     val albumCount: Int = 0,
     val coverArt: String? = null,
     val album: List<AlbumDto> = emptyList(),

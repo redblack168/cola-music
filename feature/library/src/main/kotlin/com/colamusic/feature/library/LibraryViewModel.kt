@@ -75,8 +75,11 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
+    private var nextAlbumOffset: Int = 0
+
     fun refresh() {
         viewModelScope.launch {
+            nextAlbumOffset = 0
             _state.update { it.copy(loading = true, error = null, loadingMore = false, endReached = false) }
             coroutineScope {
                 val foldersD = async { repo.musicFolders() }
@@ -93,6 +96,7 @@ class LibraryViewModel @Inject constructor(
 
                 val folderList = (folders as? Outcome.Success)?.value.orEmpty()
                 val albumList = (albums as? Outcome.Success)?.value.orEmpty()
+                nextAlbumOffset = albumList.size
                 val starredResult = (starred as? Outcome.Success)?.value
                 val err = listOfNotNull(
                     (albums as? Outcome.Failure)?.message,
@@ -103,7 +107,7 @@ class LibraryViewModel @Inject constructor(
                     it.copy(
                         loading = false,
                         musicFolders = folderList,
-                        albums = albumList,
+                        albums = albumList.distinctBy { a -> a.id },
                         artists = (artists as? Outcome.Success)?.value.orEmpty(),
                         playlists = (playlists as? Outcome.Success)?.value.orEmpty(),
                         starredAlbums = starredResult?.albums.orEmpty(),
@@ -125,18 +129,19 @@ class LibraryViewModel @Inject constructor(
     fun loadMoreAlbums() {
         val s = _state.value
         if (s.loading || s.loadingMore || s.endReached) return
-        val offset = s.albums.size
+        val offset = nextAlbumOffset
         _state.update { it.copy(loadingMore = true) }
         viewModelScope.launch {
             when (val page = repo.allAlbumsByName(PAGE_SIZE, offset)) {
                 is Outcome.Success -> {
                     val incoming = page.value
+                    nextAlbumOffset = offset + incoming.size
                     _state.update { cur ->
                         val merged = (cur.albums + incoming).distinctBy { it.id }
                         cur.copy(
                             albums = merged,
                             loadingMore = false,
-                            endReached = incoming.size < PAGE_SIZE || merged.size == cur.albums.size,
+                            endReached = incoming.size < PAGE_SIZE || incoming.isEmpty() || merged.size == cur.albums.size,
                         )
                     }
                 }

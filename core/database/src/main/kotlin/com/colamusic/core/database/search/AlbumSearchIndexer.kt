@@ -42,6 +42,18 @@ class AlbumSearchIndexer @Inject constructor(
                 PinyinIndexer.initials(artist) else ""),
     )
 
+    suspend fun countCached(): Int = cachedAlbumDao.count()
+
+    suspend fun deleteByIds(ids: List<String>) {
+        if (ids.isEmpty()) return
+        db.withTransaction {
+            ids.chunked(500).forEach { chunk ->
+                cachedAlbumDao.deleteByIds(chunk)
+                searchDao.deleteByAlbumIds(chunk)
+            }
+        }
+    }
+
     suspend fun pruneStale(validIds: Set<String>) {
         db.withTransaction {
             val stale = cachedAlbumDao.allIds().filterNot { it in validIds }
