@@ -12,7 +12,8 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
 
-names = {"dic": "DIC Music", "mteam": "M-Team"}
+names = {"mteam": "M-Team", "dic": "DIC Music", "1ptba": "1PTBA", "52pt": "52PT"}
+SERVER_SITES = tuple(names)
 USER_AGENT = "ColaMusic/0.4.12 (fnOS; private library catalog)"
 
 
@@ -21,18 +22,20 @@ class SiteLoginRequired(Exception):
 
 
 def lookup(site, term, key):
-    if site == 'dic':
-        req = Request('https://dicmusic.com/ajax.php?' + urlencode(dict(action='browse', searchstr=term)),
-                      headers={'Authorization':key, 'Accept':'application/json'})
-    elif site == 'mteam':
+    from feeds import HOSTS,cache
+    from options import candidates
+    try:
+        if site in HOSTS:
+            return cache.search(site,term,key)
+        if site=="dic":
+            import dic_client
+            return candidates(site,dic_client.request("browse",key,term=term))
+        if site != 'mteam':
+            raise SiteLoginRequired()
         payload = dict(mode='normal', keyword=term, pageNumber=1, pageSize=25, categories=['408','434'])
         req = Request('https://api.m-team.cc/api/torrent/search', data=json.dumps(payload).encode(),
-                      headers={'x-api-key':key, 'Content-Type':'application/json'})
-    else:
-        raise ValueError()
-    req.add_header("User-Agent", USER_AGENT)
-    req.add_header("Accept", "application/json")
-    try:
+                      headers={'x-api-key':key,'User-Agent':USER_AGENT,'Accept':'application/json',
+                               'Content-Type':'application/json'})
         with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=4) as r:
             info = json.loads(r.read(2000000))
     except HTTPError as exc:
@@ -40,13 +43,10 @@ def lookup(site, term, key):
             if exc.code in (301, 302, 303, 307, 308, 401, 403):
                 raise SiteLoginRequired() from None
             raise
-    if site=='dic' and info.get('status')=='success':
-        rows=info['response']['results']
-    elif site=='mteam' and str(info.get('code'))=='0':
+    if str(info.get('code'))=='0':
         rows=info['data']['data']
     else:
         raise ValueError()
-    from options import candidates
     return candidates(site,rows)
 
 class Busy(Exception):
@@ -62,12 +62,13 @@ class CatalogSearch:
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=len(names), thread_name_prefix="catalog")
         self.cache = OrderedDict()
+        self.health = {}
         self.next_allowed = 0.0
         self.inflight = None
         self.unfinished = ()
 
     def search(self, term, selected, active):
-        sites = tuple(s for s in names if s in selected and s in active)
+        sites = tuple(s for s in SERVER_SITES if s in selected and s in active)
         if not sites:
             raise ValueError("No configured sites selected")
         # Share no results across a credential rotation. Never persist queries or keys.
@@ -112,6 +113,8 @@ class CatalogSearch:
                     errors[names[site]] = '目录查询失败，请检查网络和站点授权'
             body = dict(query=term, results=results, site_errors=errors)
             with self.lock:
+                for site,digest in scope:
+                    self.health[site] = (digest, errors.get(names[site]))
                 self.unfinished = tuple(pending)
                 if not errors:
                     self.cache[identity] = (self.now() + self.ttl, body)
@@ -126,13 +129,42 @@ class CatalogSearch:
             with self.lock:
                 self.inflight = None
 
+    def statuses(self,active):
+        result = []
+        with self.lock:
+            for site,label in names.items():
+                if site=="dic" and site not in active:
+                    result.append(dict(id=site,name=label,enabled=False,ok=False,
+                                       message="请在 fnOS 的专用浏览器中登录 DIC Music"))
+                    continue
+                enabled = site in active
+                digest,error = self.health.get(site,(None,None))
+                checked = enabled and hashlib.sha256(active[site].encode()).digest()==digest
+                mode = "目录搜索" if site in ("mteam","dic") else "最近 50 条音乐 · RSS"
+                message = "未配置" if not enabled else f"{mode} · 搜索时验证"
+                if site=="dic" and not checked:
+                    checked,error=True,None
+                    mode="fnOS 已登录"
+                if checked:
+                    message = error or f"{mode} · 最近查询成功"
+                result.append(dict(id=site,name=label,enabled=enabled,ok=checked and not error,
+                                   message=message))
+        return result
+
 
 searches = CatalogSearch(lookup)
 
 
 def sites():
+    import dic_client
     cfg = json.loads(Path('/config/catalog.json').read_text())
-    return {k:cfg[k].strip() for k in names if isinstance(cfg.get(k),str) and cfg[k].strip()}
+    # DIC's credential stays in the separate browser. The local generation
+    # only invalidates cached selections when that browser signs out.
+    config={k:cfg[k].strip() for k in SERVER_SITES if k!="dic" and isinstance(cfg.get(k),str) and cfg[k].strip()}
+    generation=dic_client.scope()
+    if generation:
+        config["dic"]=generation
+    return config
 
 
 class Catalog(BaseHTTPRequestHandler):
@@ -175,9 +207,8 @@ class Catalog(BaseHTTPRequestHandler):
         except Exception:
             return self.answer(503,{'detail':'配置不可用'})
         if url.path=='/api/v1/status':
-            statuses=[dict(id=k,name=n,enabled=k in active,ok=False,
-                message='目录密钥已配置，搜索时验证' if k in active else '未配置站点 API 密钥') for k,n in names.items()]
-            return self.answer(200,dict(ok=True,version='cola-1.1' if queue else 'catalog-only-1.0',
+            statuses=searches.statuses(active)
+            return self.answer(200,dict(ok=True,version='cola-1.2' if queue else 'catalog-only-1.0',
                                         sites=statuses, manual_import=bool(queue),
                                         selected_download=bool(queue and active),
                                         qbittorrent_ok=bool(queue),navidrome_ok=bool(queue)))
@@ -195,7 +226,7 @@ class Catalog(BaseHTTPRequestHandler):
         self.answer(200, picks.present(body,active,bool(queue)))
     def do_POST(self):
         from transfer import Invalid, MAX_BYTES
-        from options import approved_metainfo
+        from options import approved_metainfo, ProviderFailure
         if not self.authenticated(): return
         if not queue or self.path not in ('/api/v1/cola/select','/api/v1/cola/import'):
             return self.answer(405,{'detail':'当前服务不支持此操作'})
@@ -210,19 +241,33 @@ class Catalog(BaseHTTPRequestHandler):
             return self.answer(413,{'detail':'文件大小不符合要求'})
         if not writing.acquire(timeout=3):
             return self.answer(429,{'detail':'请稍后再试'})
+        stage,site="读取确认","import" if is_import else "select"
         try:
             data=self.rfile.read(int(length))
             if len(data)!=int(length): raise Invalid("文件不完整")
             if not is_import:
                 active=sites()
-                token=json.loads(data)["selection_id"]
+                payload=json.loads(data)
+                if not isinstance(payload,dict) or not isinstance(payload.get("selection_id"),str):
+                    raise Invalid("选择信息无效，请重新搜索")
+                token=payload["selection_id"]
                 site,rid=picks.take(token,active)
+                stage="读取站点任务"
                 data=approved_metainfo(site,rid,active[site])
+            stage="检查存储与下载服务"
             job=queue.submit(data)
+        except ProviderFailure as exc:
+            print("submit",site,exc.stage,exc.code,flush=True)
+            return self.answer(502,{'detail':str(exc)})
         except Invalid as exc:
+            print("submit",site,stage,"rejected",str(exc),flush=True)
             return self.answer(400,{'detail':str(exc)})
-        except Exception:
-            return self.answer(502,{'detail':'暂时无法处理，请先查看下载列表'})
+        except (json.JSONDecodeError,UnicodeDecodeError):
+            print("submit",site,stage,"invalid-json",flush=True)
+            return self.answer(400 if stage=="读取确认" else 502,{'detail':stage+"失败：数据格式异常"})
+        except Exception as exc:
+            print("submit",site,stage,type(exc).__name__,getattr(exc,"code",None),flush=True)
+            return self.answer(502,{'detail':stage+"失败，请先检查下载任务"})
         finally:
             writing.release()
         self.answer(202,job)

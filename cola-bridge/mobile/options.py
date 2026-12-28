@@ -8,11 +8,14 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+from urllib.error import HTTPError
+from http.client import HTTPException
 
-from catalog import NoRedirect, USER_AGENT
-from transfer import MAX_BYTES, allowed_url, check
+from catalog import NoRedirect, USER_AGENT, names, SiteLoginRequired
+from transfer import MAX_BYTES, Invalid, allowed_url, check
+from feeds import HOSTS, valid_link
 
 
 def fold(s):
@@ -42,7 +45,7 @@ def audio_hint(text):
 
 def candidates(site, rows):
     out = []
-    for row in rows[:25]:
+    for row in rows[:50 if site in HOSTS else 25]:
         if not isinstance(row,dict):
             continue
         dic = site == "dic"
@@ -61,10 +64,12 @@ def candidates(site, rows):
                                 ("format","encoding","media","smallDescr","remasterTitle")).strip()[:160]
             badge, quality = audio_hint(title+" "+subtitle)
             seeders = min(1000000,number((r.get("status") or {}).get("seeders") if not dic else r.get("seeders")))
-            out.append(dict(site_id=site,site_name="DIC Music" if dic else "M-Team",
+            if site in HOSTS and not valid_link(site,row.get("_enclosure")):
+                continue
+            out.append(dict(site_id=site,site_name=names[site],
                             title=title,artist=artist,album=name,subtitle=subtitle,quality_badge=badge,
                             quality_score=quality,size_bytes=number(r.get("size")),seeders=seeders,
-                            _release=rid))
+                            _release=rid, _enclosure=row.get("_enclosure") if site in HOSTS else None))
     return out
 
 
@@ -86,6 +91,7 @@ class Picks:
                 row = dict(entry)
                 site = row["site_id"]
                 release = row.pop("_release")
+                enclosure = row.pop("_enclosure",None)
                 ref = (site,release or row["title"])
                 if ref in seen:
                     continue
@@ -94,7 +100,7 @@ class Picks:
                 if enabled and release:
                     token = secrets.token_urlsafe(24)
                     scope = hashlib.sha256(active[site].encode()).digest()
-                    self.items[token] = (self.now()+1800,site,release,scope)
+                    self.items[token] = (self.now()+1800,site,enclosure or release,scope)
                     row["selection_id"] = token
                 results.append(row)
                 if len(results) == 3:
@@ -112,29 +118,126 @@ class Picks:
         return site,rid
 
 
+class ProviderFailure(Exception):
+    """Public text and fixed diagnostic codes only. Never include an upstream URL."""
+    def __init__(self, site, stage, code, message):
+        super().__init__(f"{names[site]} · {stage}：{message}")
+        self.code = code
+        self.stage = stage
+
+
+def _mteam_link(url, *, redirected_from=None):
+    try:
+        if (not isinstance(url,str) or not 0<len(url)<=8192 or not url.isascii()
+                or re.search(r"[\x00-\x20\\\x7f]",url)):
+            return False
+        if allowed_url(url,("m-team.cc","m-team.io")):
+            return True
+        # M-Team's signed RSS endpoint dispatches to regional file servers.
+        # Allow only a final signed HTTPS hop from the API.
+        if not redirected_from or not allowed_url(url,("halomt.com",)):
+            return False
+        origin,dest=urlsplit(redirected_from),urlsplit(url)
+        return bool(origin.hostname in ("api.m-team.cc","api.m-team.io")
+                    and origin.path in ("/api/rss/dlv2","/api/rss/dl")
+                    and re.fullmatch(r"[a-z0-9-]{1,32}\.halomt\.com",dest.hostname or "")
+                    and re.search(r"(?:^|&)sign=[^&]+",dest.query))
+    except ValueError:
+        return False
+
+
+def _read(client, req, site, stage, maximum, timeout, *, redirects=0, seen=()):
+    deadline = time.monotonic()+timeout
+    try:
+        with client.open(req,timeout=timeout) as response:
+            data = response.read(maximum+1)
+        if len(data)>maximum:
+            raise ProviderFailure(site,stage,"size","响应过大，请选择其他版本")
+        return data
+    except HTTPError as exc:
+        status = exc.code
+        location = (exc.headers or {}).get("Location","")
+        exc.close()
+        if (status in (301,302,303,307,308) and location and site=="mteam"
+                and redirects and req.get_method()=="GET" and _mteam_link(req.full_url)):
+            try:
+                url=urljoin(req.full_url,location)
+                parsed=urlsplit(url)
+            except ValueError:
+                raise ProviderFailure(site,stage,"bad-location","站点跳转地址无效") from None
+            if not _mteam_link(url,redirected_from=req.full_url):
+                # No path, query, userinfo or signed URL in the log.
+                host=parsed.hostname or ""
+                if not re.fullmatch(r"[a-z0-9.-]{1,120}",host):
+                    host="unknown"
+                print("submit mteam blocked redirect host",host,flush=True)
+                raise ProviderFailure(site,stage,"untrusted","已拦截未经验证的跳转地址") from None
+            if re.search(r"/(?:login|signin|auth)(?:[./]|$)",parsed.path,re.I):
+                raise ProviderFailure(site,stage,"login","站点要求登录，请检查下载权限") from None
+            if url in seen or url==req.full_url:
+                raise ProviderFailure(site,stage,"loop","站点跳转循环，请稍后再试")
+            # Rebuild the request without any authorization, cookies, or referrer.
+            follow=Request(url,headers={"User-Agent":USER_AGENT})
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise ProviderFailure(site,stage,"timeout","站点响应超时")
+            return _read(client,follow,site,stage,maximum,remaining,redirects=redirects-1,
+                         seen=seen+(req.full_url,))
+        if status in (401,403):
+            message="站点拒绝了请求，请检查授权和下载权限"
+        elif status in (301,302,303,307,308):
+            message="站点请求跳转，请检查登录状态"
+        elif status==429:
+            message="站点请求过于频繁，请稍后再试"
+        elif status in (400,404,410):
+            message="该版本或链接已失效，请重新搜索"
+        else:
+            message="站点响应异常，请稍后再试"
+        raise ProviderFailure(site,stage,str(status),f"{message}（HTTP {status}）") from None
+    except (TimeoutError,OSError,HTTPException) as exc:
+        raise ProviderFailure(site,stage,type(exc).__name__,"网络超时或连接中断，请稍后重新搜索") from None
+
+
 def approved_metainfo(site, rid, key):
-    """Invoked only for the specific release the user explicitly approved."""
-    check(re.fullmatch("[1-9][0-9]{0,19}", rid))
+    """Invoked only for the release the listener explicitly approved."""
     client = build_opener(ProxyHandler({}),NoRedirect())
     if site == "mteam":
-        encoded = urlencode({"id":rid})
-        req = Request("https://api.m-team.cc/api/torrent/genDlToken?"+encoded,
-                      data=encoded.encode(),headers={"x-api-key":key, "User-Agent":USER_AGENT,
-                                                    "Accept":"application/json"})
-        with client.open(req,timeout=6) as response:
-            body=json.loads(response.read(16384))
+        check(isinstance(rid,str) and re.fullmatch("[1-9][0-9]{0,19}",rid))
+        # Send a single form value. Putting the same id in the URL as well can
+        # make the provider see a list instead of a single release identifier.
+        req = Request("https://api.m-team.cc/api/torrent/genDlToken",
+                      data=urlencode({"id":rid}).encode("ascii"),
+                      headers={"x-api-key":key, "User-Agent":USER_AGENT,
+                               "Content-Type":"application/x-www-form-urlencoded",
+                               "Accept":"application/json"})
+        raw = _read(client,req,site,"获取授权",16384,5)
+        try:
+            body = json.loads(raw)
+        except (ValueError,UnicodeError):
+            raise ProviderFailure(site,"获取授权","format","未返回有效的授权信息") from None
+        if not isinstance(body,dict) or str(body.get("code"))!="0":
+            raise ProviderFailure(site,"获取授权","denied","请检查下载权限、额度和版本状态")
         url=body.get("data")
-        check(str(body.get("code"))=="0" and isinstance(url,str)
-              and allowed_url(url,("m-team.cc",)), "此来源暂不可用，请选择其他版本")
-        # The second request must not carry the account API key.
-        req=Request(url, headers={"User-Agent":USER_AGENT})
-    elif site == "dic":
-        # Do not consume a voucher or attach cookies.
-        req=Request("https://dicmusic.com/ajax.php?" + urlencode({"action":"download","id":rid}),
-                    headers={"Authorization":key,"User-Agent":USER_AGENT})
+        if not _mteam_link(url):
+            raise ProviderFailure(site,"获取授权","origin","站点未返回可信的下载地址")
+    elif site in HOSTS:
+        check(valid_link(site,rid),"此音源链接已失效，请重新搜索")
+        url=rid.url
+    elif site=="dic":
+        import dic_client
+        check(isinstance(rid,str) and re.fullmatch("[1-9][0-9]{0,19}",rid))
+        try:
+            return dic_client.request("select",key,id=rid)
+        except SiteLoginRequired:
+            raise ProviderFailure(site,"授权","signed-out","请在 fnOS 中重新登录") from None
+        except (ValueError,OSError):
+            raise ProviderFailure(site,"读取任务文件","browser","请检查站点权限或重新搜索") from None
     else:
-        raise ValueError()
-    with client.open(req,timeout=8) as response:
-        data=response.read(MAX_BYTES+1)
-    check(len(data)<=MAX_BYTES and data.startswith(b"d"), "站点未提供有效的音乐任务")
+        raise Invalid("请在手机上登录该站点并选择已授权文件")
+    # Only allow a bounded series of first-party M-Team HTTPS GETs.
+    data = _read(client,Request(url,headers={"User-Agent":USER_AGENT}),
+                 site,"读取任务文件",MAX_BYTES,7,redirects=3 if site=="mteam" else 0)
+    if not data.startswith(b"d"):
+        kind = "json" if data.lstrip().startswith(b"{") else "format"
+        raise ProviderFailure(site,"读取任务文件",kind,"站点未提供有效文件，请检查下载权限或重新搜索")
     return data

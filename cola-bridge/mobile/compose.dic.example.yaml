@@ -1,0 +1,26 @@
+services:
+  dic:
+    image: cola-dic-browser:1
+    pull_policy: never
+    restart: unless-stopped
+    user: "1000:1001"
+    init: true
+    read_only: true
+    pids_limit: 240
+    mem_limit: 1152m
+    cpus: 1.4
+    shm_size: 256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HOME: /profile
+      LANG: C.UTF-8
+      PYTHONDONTWRITEBYTECODE: "1"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    volumes:
+      - ./dic-profile:/profile:rw
+      - ./dic-ipc:/ipc:rw
+      - ./dic-console:/console:rw
+      - ./dic_browser.py:/app/dic_browser.py:ro
+      - ./dic_console.py:/app/dic_console.py:ro

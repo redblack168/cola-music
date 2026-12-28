@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 from catalog import NoRedirect
@@ -20,7 +21,7 @@ AUDIO = {".flac", ".wav", ".mp3", ".ogg", ".opus", ".aac", ".m4a", ".alac", ".ai
          ".ape", ".wv", ".dsf", ".dff", ".wma", ".mpc", ".mka", ".tak"}
 EXTRAS = {".cue", ".jpg", ".jpeg", ".png", ".webp", ".txt", ".log", ".md5", ".lrc", ".nfo",
           ".sfv", ".pdf", ".gif", ".m3u", ".m3u8", ".accurip", ".bmp", ".tif", ".tiff"}
-SITES = ("m-team.cc", "dicmusic.com", "1ptba.com", "52pt.site")
+SITES = ("m-team.cc", "m-team.io", "dicmusic.com", "tracker.52dic.vip", "1ptba.com", "52pt.site")
 
 
 class Invalid(ValueError):
@@ -165,7 +166,18 @@ class Qbit:
 
     def get(self, path, **kv):
         self.auth()
-        return json.loads(self.raw(path + "?" + urlencode(kv)))
+        endpoint = path + "?" + urlencode(kv)
+        try:
+            return json.loads(self.raw(endpoint))
+        except HTTPError as exc:
+            # The WebUI can expire a session before our timer. Only retry a
+            # read, never add a second time after an ambiguous submission.
+            exc.close()
+            if exc.code not in (401,403):
+                raise
+            self.expires=0
+            self.auth()
+            return json.loads(self.raw(endpoint))
 
     def add(self, content, destination, incoming):
         self.auth()

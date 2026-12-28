@@ -1,0 +1,12 @@
+# Runtime secrets and state remain private on the server.
+/dic-profile/
+/dic-console/
+/dic-ipc/
+/config/
+/state/
+/compose.dic.yaml
+__pycache__/
+*.pyc
+*.sqlite*
+*.torrent
+*.cmd

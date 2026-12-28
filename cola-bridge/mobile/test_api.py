@@ -35,6 +35,7 @@ class PhoneProtocol(TestCase):
                                               progress=0, detail="", tracks=[])
         self.queue.list.return_value = [self.queue.submit.return_value]
         self.lookup = Mock()
+        self.lookup.statuses.return_value = []
         self.lookup.search.return_value = dict(
             query="fixture", results=candidates("mteam", [{"name": "fixture FLAC", "id": 27}]),
             site_errors={"DIC Music": "sign-in required"})
