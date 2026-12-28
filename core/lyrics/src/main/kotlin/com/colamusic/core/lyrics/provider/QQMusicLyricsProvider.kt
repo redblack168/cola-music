@@ -13,28 +13,16 @@ import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
-/**
- * QQ Music — unofficial public API. OFF by default; user opt-in via Settings.
- *
- * Endpoints (community-reverse-engineered, subject to upstream change):
- *   GET https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298
- *       &format=json&t=0&p=1&n=5&w=<query>
- *     → { data: { song: { list: [ { songmid, songname, singer:[{name}], albumname, interval } ] } } }
- *
- *   GET https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=<mid>&format=json
- *     headers: Referer: https://y.qq.com/
- *     → { code: 0, lyric: "<base64 LRC>", trans: "<base64 translations>" }
- *
- * Rate limit: circuit breaker on 4xx/5xx. This provider may break without
- * notice if upstream changes — matched by the settings-level "I understand"
- * toggle.
- */
 @Singleton
 class QQMusicLyricsProvider @Inject constructor(
-    private val client: OkHttpClient,
+    @Named("plain") private val client: OkHttpClient,
     private val json: Json,
     private val normalizer: TextNormalizer,
 ) : LyricsProvider {
@@ -79,7 +67,7 @@ class QQMusicLyricsProvider @Inject constructor(
                 .addQueryParameter("songmid", mid)
                 .addQueryParameter("format", "json")
                 .build().toString()
-            val body = fetchWithReferer(lyricUrl) ?: continue
+            val body = runCatching { fetchWithReferer(lyricUrl) }.getOrNull() ?: continue
             val lyric = runCatching { json.decodeFromString(LyricEnvelope.serializer(), body) }
                 .getOrNull() ?: continue
             val b64 = lyric.lyric?.takeIf { it.isNotBlank() } ?: continue
@@ -107,21 +95,21 @@ class QQMusicLyricsProvider @Inject constructor(
 
     private fun fetch(url: String): String? {
         val req = Request.Builder().url(url)
-            .header("User-Agent", "Mozilla/5.0 (compatible; cola-music/0.4.3)")
+            .header("User-Agent", "Mozilla/5.0 (compatible; cola-music/0.5.0)")
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
+            if (!resp.isSuccessful) throw IOException("QQ HTTP ${resp.code}")
             return resp.body?.string()
         }
     }
 
     private fun fetchWithReferer(url: String): String? {
         val req = Request.Builder().url(url)
-            .header("User-Agent", "Mozilla/5.0 (compatible; cola-music/0.4.3)")
+            .header("User-Agent", "Mozilla/5.0 (compatible; cola-music/0.5.0)")
             .header("Referer", "https://y.qq.com/")
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
+            if (!resp.isSuccessful) throw IOException("QQ lyric HTTP ${resp.code}")
             return resp.body?.string()
         }
     }
@@ -147,15 +135,14 @@ class QQMusicLyricsProvider @Inject constructor(
         private val failThreshold: Int = 3,
         private val coolDownMs: Long = 60_000L,
     ) {
-        @Volatile private var failures = 0
-        @Volatile private var openUntil = 0L
-        fun allow(): Boolean = System.currentTimeMillis() >= openUntil
-        fun success() { failures = 0 }
+        private val failures = AtomicInteger(0)
+        private val openUntil = AtomicLong(0L)
+        fun allow(): Boolean = System.currentTimeMillis() >= openUntil.get()
+        fun success() { failures.set(0) }
         fun fail() {
-            failures++
-            if (failures >= failThreshold) {
-                openUntil = System.currentTimeMillis() + coolDownMs
-                failures = 0
+            if (failures.incrementAndGet() >= failThreshold) {
+                openUntil.set(System.currentTimeMillis() + coolDownMs)
+                failures.set(0)
             }
         }
     }

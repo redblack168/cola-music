@@ -30,6 +30,8 @@ class PlaylistDetailViewModel @Inject constructor(
     private val _state = MutableStateFlow(PlaylistDetailState())
     val state: StateFlow<PlaylistDetailState> = _state.asStateFlow()
 
+    val currentSong: StateFlow<Song?> = controller.currentSong
+
     init { refresh() }
 
     fun refresh() {

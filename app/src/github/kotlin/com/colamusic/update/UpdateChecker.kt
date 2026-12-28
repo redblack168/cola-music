@@ -111,14 +111,21 @@ class UpdateChecker @Inject constructor(
         )
     }
 
+    private val prefs by lazy {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     /** Kicks a DownloadManager job. Returns the queued download id. */
     fun download(info: UpdateInfo): Long {
-        val dir = File(context.getExternalFilesDir(null), "updates").apply { mkdirs() }
-        // Wipe prior APKs so we don't accumulate over versions, and so a
-        // half-finished previous attempt can't get reused as the install
-        // source.
+        val baseDir = context.getExternalFilesDir(null)
+            ?: throw IllegalStateException("External storage unavailable for update download")
+        val dir = File(baseDir, "updates").apply { mkdirs() }
         dir.listFiles { f -> f.name.endsWith(".apk") }?.forEach { runCatching { it.delete() } }
-        val target = File(dir, info.apkName)
+
+        // Sanitize apkName to a bare filename to prevent path traversal from remote JSON.
+        val safeName = File(info.apkName).name.takeIf { it.endsWith(".apk", ignoreCase = true) }
+            ?: "cola-music-${info.latestVersion}.apk"
+        val target = File(dir, safeName)
 
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         val req = DownloadManager.Request(Uri.parse(info.apkUrl))
@@ -128,28 +135,57 @@ class UpdateChecker @Inject constructor(
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationUri(Uri.fromFile(target))
             .setAllowedOverMetered(true)
-            // GitHub release downloads 302 to objects.githubusercontent.com;
-            // declare we accept APK bytes and never serve us a cached HTML
-            // edge response. DownloadManager follows 30x by default since
-            // API 24, but the explicit headers help when intermediate proxies
-            // are in play.
             .addRequestHeader("Accept", "application/vnd.android.package-archive,*/*;q=0.8")
             .addRequestHeader("Cache-Control", "no-cache")
-        return dm.enqueue(req)
+        val id = dm.enqueue(req)
+        prefs.edit().putLong(KEY_PENDING_DOWNLOAD_ID, id).apply()
+        return id
     }
 
-    /** Called by [UpdateInstallReceiver] on ACTION_DOWNLOAD_COMPLETE. */
-    fun openInstall(apkFile: File) {
+    fun consumeExpectedDownloadId(receivedId: Long): Boolean {
+        val expected = prefs.getLong(KEY_PENDING_DOWNLOAD_ID, -1L)
+        if (expected < 0L || expected != receivedId) return false
+        prefs.edit().remove(KEY_PENDING_DOWNLOAD_ID).apply()
+        return true
+    }
+
+    fun buildInstallIntent(apkFile: File): Intent {
         val uri: Uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
             apkFile,
         )
-        val install = Intent(Intent.ACTION_VIEW).apply {
+        return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
         }
-        context.startActivity(install)
+    }
+
+    /** Called by [UpdateInstallReceiver] on ACTION_DOWNLOAD_COMPLETE. */
+    fun openInstall(apkFile: File) {
+        val install = buildInstallIntent(apkFile)
+        // Always post a tappable notification so Android 10+ background activity
+        // restrictions never strand the user if the app is backgrounded.
+        runCatching {
+            val pi = android.app.PendingIntent.getActivity(
+                context,
+                INSTALL_NOTIF_ID,
+                install,
+                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val nm = context.getSystemService(android.app.NotificationManager::class.java)
+            val notif = androidx.core.app.NotificationCompat.Builder(context, com.colamusic.ColaApp.CHANNEL_UPDATES)
+                .setSmallIcon(com.colamusic.core.player.R.drawable.ic_notification)
+                .setContentTitle("可乐音乐更新已就绪")
+                .setContentText("点击安装新版本")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                .build()
+            nm?.notify(INSTALL_NOTIF_ID, notif)
+        }
+        // Best-effort direct launch when foregrounded.
+        runCatching { context.startActivity(install) }
     }
 
     private fun isNewer(remote: String, current: String): Boolean {
@@ -168,6 +204,9 @@ class UpdateChecker @Inject constructor(
 
     companion object {
         private const val REPO = "redblack168/cola-music"
+        private const val PREFS_NAME = "cola_updater"
+        private const val KEY_PENDING_DOWNLOAD_ID = "pending_download_id"
+        private const val INSTALL_NOTIF_ID = 2001
     }
 }
 

@@ -31,43 +31,56 @@ class SubsonicRepository @Inject constructor(
         true
     }
 
-    /** Tries a login with the supplied config. On success, persists it. */
+    /** Tries a login with the supplied config. Persists only after ping succeeds. */
     override suspend fun login(config: SubsonicConfig): Outcome<SessionProbe> = outcome {
-        sessionStore.save(config)
-        val ping = api.ping().response
-        if (ping.status != "ok") {
-            sessionStore.clear()
-            error(ping.error?.message ?: "Auth failed")
+        sessionStore.setPending(config)
+        try {
+            val ping = api.ping().response
+            if (ping.status != "ok") {
+                error(ping.error?.message ?: "Auth failed")
+            }
+            val extensions = runCatching {
+                api.getOpenSubsonicExtensions().response.openSubsonicExtensions
+            }.getOrDefault(emptyList())
+            sessionStore.save(config)
+            SessionProbe(
+                serverVersion = ping.serverVersion,
+                openSubsonic = ping.openSubsonic,
+                extensionNames = extensions.map { it.name },
+            ).also { Logx.i("net", "Logged in: $it") }
+        } finally {
+            sessionStore.setPending(null)
         }
-        val extensions = runCatching {
-            api.getOpenSubsonicExtensions().response.openSubsonicExtensions
-        }.getOrDefault(emptyList())
-        SessionProbe(
-            serverVersion = ping.serverVersion,
-            openSubsonic = ping.openSubsonic,
-            extensionNames = extensions.map { it.name },
-        ).also { Logx.i("net", "Logged in: $it") }
     }
 
     override fun logout() = sessionStore.clear()
 
+    private fun checkOk(status: String, err: com.colamusic.core.network.dto.SubsonicError?, op: String) {
+        if (status != "ok") error(err?.message ?: "$op failed: $status")
+    }
+
     override suspend fun newest(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        api.getAlbumList2("newest", size = size, offset = offset).response
-            .albumList2?.album.orEmpty().map { it.toDomain() }
+        val r = api.getAlbumList2("newest", size = size, offset = offset).response
+        checkOk(r.status, r.error, "newest")
+        r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun recent(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        api.getAlbumList2("recent", size = size, offset = offset).response
-            .albumList2?.album.orEmpty().map { it.toDomain() }
+        val r = api.getAlbumList2("recent", size = size, offset = offset).response
+        checkOk(r.status, r.error, "recent")
+        r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun frequent(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        api.getAlbumList2("frequent", size = size, offset = offset).response
-            .albumList2?.album.orEmpty().map { it.toDomain() }
+        val r = api.getAlbumList2("frequent", size = size, offset = offset).response
+        checkOk(r.status, r.error, "frequent")
+        r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun starred(): Outcome<SearchResult> = outcome {
-        val s = api.getStarred2().response.starred2
+        val r = api.getStarred2().response
+        checkOk(r.status, r.error, "starred")
+        val s = r.starred2
         SearchResult(
             artists = s?.artist.orEmpty().map { it.toDomain() },
             albums = s?.album.orEmpty().map { it.toDomain() },
@@ -76,33 +89,42 @@ class SubsonicRepository @Inject constructor(
     }
 
     override suspend fun allAlbumsByName(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        api.getAlbumList2("alphabeticalByName", size = size, offset = offset).response
-            .albumList2?.album.orEmpty().map { it.toDomain() }
+        val r = api.getAlbumList2("alphabeticalByName", size = size, offset = offset).response
+        checkOk(r.status, r.error, "allAlbumsByName")
+        r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun artists(): Outcome<List<Artist>> = outcome {
-        api.getArtists().response.artists?.index.orEmpty()
+        val r = api.getArtists().response
+        checkOk(r.status, r.error, "artists")
+        r.artists?.index.orEmpty()
             .flatMap { it.artist }
             .map { it.toDomain() }
     }
 
     override suspend fun artistAlbums(artistId: String): Outcome<List<Album>> = outcome {
-        api.getArtist(artistId).response.artist?.album.orEmpty().map { it.toDomain() }
+        val r = api.getArtist(artistId).response
+        checkOk(r.status, r.error, "artistAlbums")
+        r.artist?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun albumSongs(albumId: String): Outcome<AlbumWithSongs> = outcome {
-        val detail = api.getAlbum(albumId).response.album
-            ?: error("Album $albumId not found")
+        val r = api.getAlbum(albumId).response
+        checkOk(r.status, r.error, "albumSongs")
+        val detail = r.album ?: error("Album $albumId not found")
         detail.toDomain()
     }
 
     override suspend fun randomSongs(size: Int): Outcome<List<Song>> = outcome {
-        api.getRandomSongs(size = size).response
-            .randomSongs?.song.orEmpty().map { it.toDomain() }
+        val r = api.getRandomSongs(size = size).response
+        checkOk(r.status, r.error, "randomSongs")
+        r.randomSongs?.song.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun search(query: String): Outcome<SearchResult> = outcome {
-        val s = api.search3(query).response.searchResult3 ?: Search3Body()
+        val r = api.search3(query).response
+        checkOk(r.status, r.error, "search")
+        val s = r.searchResult3 ?: Search3Body()
         SearchResult(
             artists = s.artist.map { it.toDomain() },
             albums = s.album.map { it.toDomain() },
@@ -111,12 +133,15 @@ class SubsonicRepository @Inject constructor(
     }
 
     override suspend fun playlists(): Outcome<List<Playlist>> = outcome {
-        api.getPlaylists().response.playlists?.playlist.orEmpty().map { it.toDomain() }
+        val r = api.getPlaylists().response
+        checkOk(r.status, r.error, "playlists")
+        r.playlists?.playlist.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun playlist(id: String): Outcome<PlaylistWithSongs> = outcome {
-        api.getPlaylist(id).response.playlist?.toDomain()
-            ?: error("Playlist $id not found")
+        val r = api.getPlaylist(id).response
+        checkOk(r.status, r.error, "playlist")
+        r.playlist?.toDomain() ?: error("Playlist $id not found")
     }
 
     override suspend fun createPlaylist(name: String, songIds: List<String>): Outcome<String> = outcome {

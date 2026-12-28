@@ -7,10 +7,10 @@ import androidx.work.WorkerParameters
 import com.colamusic.core.common.Logx
 import com.colamusic.core.download.DownloadRepository
 import com.colamusic.core.download.DownloadStorage
-import com.colamusic.core.network.SessionStore
-import com.colamusic.core.network.SubsonicUrls
+import com.colamusic.core.player.StreamPolicy
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -19,42 +19,43 @@ import okio.buffer
 import okio.sink
 import okio.source
 import java.io.File
+import java.io.IOException
+import javax.inject.Named
 
-/**
- * Drains the download queue by fetching each queued song from Navidrome using
- * `/rest/download.view?id=…` and writing it atomically to the music cache.
- * Progress is mirrored into the DB so the UI stays live.
- *
- * Retries are left to WorkManager's backoff. LRU eviction runs after each
- * batch completes.
- */
 @HiltWorker
 class DownloadSongWorker @AssistedInject constructor(
     @Assisted context: Context,
     @Assisted params: WorkerParameters,
     private val repo: DownloadRepository,
     private val storage: DownloadStorage,
-    private val sessionStore: SessionStore,
-    private val okHttp: OkHttpClient,
+    private val streamPolicy: StreamPolicy,
+    @Named("streaming") private val okHttp: OkHttpClient,
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val cfg = sessionStore.current.value ?: return@withContext Result.retry()
+        // Recover rows left in Downloading if a prior worker process was killed.
+        repo.resetStuckDownloads()
         var processed = 0
+        var hadTransientFailure = false
         while (true) {
             val next = repo.nextQueued(limit = 1).firstOrNull() ?: break
             val songId = next.songId
+            val url = streamPolicy.downloadUrl(songId)
+            if (url.isNullOrBlank()) {
+                Logx.w("download", "No download URL for $songId (not logged in or unsupported path)")
+                return@withContext if (runAttemptCount < 3) Result.retry() else Result.failure()
+            }
             repo.markDownloading(songId)
-            val url = SubsonicUrls.downloadUrl(cfg, songId)
             val suffix = next.suffix
             val rel = storage.relativePathFor(songId, suffix)
-            val tmp = File(storage.fileFor(rel).absolutePath + ".part")
             val final = storage.fileFor(rel)
+            val tmp = File(final.parentFile, "${final.name}.part")
             tmp.parentFile?.mkdirs()
-            val outcome = runCatching {
+
+            val bytes = try {
                 okHttp.newCall(Request.Builder().url(url).build()).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val body = resp.body ?: error("empty body")
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val body = resp.body ?: throw IOException("empty body")
                     val total = body.contentLength()
                     var downloaded = 0L
                     var lastReport = 0
@@ -77,15 +78,28 @@ class DownloadSongWorker @AssistedInject constructor(
                     }
                     downloaded
                 }
-            }
-            if (outcome.isFailure) {
-                val e = outcome.exceptionOrNull()
-                Logx.w("download", "song $songId failed: ${e?.message}")
-                repo.markFailed(songId, e?.message)
+            } catch (e: CancellationException) {
+                runCatching { tmp.delete() }
+                repo.requeue(songId)
+                throw e
+            } catch (e: IOException) {
+                Logx.w("download", "transient failure for $songId: ${e.message}")
+                runCatching { tmp.delete() }
+                if (runAttemptCount < 3) {
+                    repo.requeue(songId)
+                    hadTransientFailure = true
+                    break
+                } else {
+                    repo.markFailed(songId, e.message)
+                    continue
+                }
+            } catch (e: Exception) {
+                Logx.w("download", "song $songId failed: ${e.message}")
+                repo.markFailed(songId, e.message)
                 runCatching { tmp.delete() }
                 continue
             }
-            val bytes = outcome.getOrThrow()
+
             // Atomic move
             if (final.exists()) final.delete()
             if (!tmp.renameTo(final)) {
@@ -96,10 +110,9 @@ class DownloadSongWorker @AssistedInject constructor(
             repo.markCompleted(songId, rel, bytes)
             processed++
         }
-        // Enforce cap
         runCatching { repo.enforceStorageCap() }
-        Logx.i("download", "download worker done; processed=$processed")
-        Result.success()
+        Logx.i("download", "download worker done; processed=$processed retry=$hadTransientFailure")
+        if (hadTransientFailure) Result.retry() else Result.success()
     }
 
     companion object { const val UNIQUE_NAME = "cola.downloadSongs" }

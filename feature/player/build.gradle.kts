@@ -24,6 +24,7 @@ dependencies {
     implementation(project(":core:player"))
     implementation(project(":core:network"))
     implementation(project(":core:lyrics"))
+    implementation(project(":core:ui"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.bundles.lifecycle)

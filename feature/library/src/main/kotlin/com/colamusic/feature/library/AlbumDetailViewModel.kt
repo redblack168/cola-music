@@ -34,6 +34,8 @@ class AlbumDetailViewModel @Inject constructor(
     private val _state = MutableStateFlow(AlbumDetailState())
     val state: StateFlow<AlbumDetailState> = _state.asStateFlow()
 
+    val currentSong: StateFlow<Song?> = controller.currentSong
+
     init {
         refresh()
     }

@@ -53,6 +53,9 @@ class UpdateViewModel @Inject constructor(
         _state.value = State.Downloading(info)
         viewModelScope.launch {
             runCatching { checker.download(info) }
+                .onFailure { e ->
+                    _state.value = State.Error(e.message ?: "启动下载失败")
+                }
         }
     }
 

@@ -107,7 +107,7 @@ class EmbyRepository @Inject constructor(
             startIndex = offset,
             limit = size,
         ).Items.map { it.toAlbumDomain() }
-        if (real.isNotEmpty()) real
+        if (real.isNotEmpty() || offset > 0) real
         else synthesizeAlbumsFromAudio(userId, sortBy = "DateCreated", order = "Descending", limit = size, offset = offset)
     }
 
@@ -121,7 +121,7 @@ class EmbyRepository @Inject constructor(
             startIndex = offset,
             limit = size,
         ).Items.map { it.toAlbumDomain() }
-        if (real.isNotEmpty()) real
+        if (real.isNotEmpty() || offset > 0) real
         else synthesizeAlbumsFromAudio(userId, sortBy = "DatePlayed", order = "Descending", limit = size, offset = offset)
     }
 
@@ -135,7 +135,7 @@ class EmbyRepository @Inject constructor(
             startIndex = offset,
             limit = size,
         ).Items.map { it.toAlbumDomain() }
-        if (real.isNotEmpty()) real
+        if (real.isNotEmpty() || offset > 0) real
         else synthesizeAlbumsFromAudio(userId, sortBy = "PlayCount", order = "Descending", limit = size, offset = offset)
     }
 
@@ -175,7 +175,7 @@ class EmbyRepository @Inject constructor(
             startIndex = offset,
             limit = size,
         ).Items.map { it.toAlbumDomain() }
-        if (real.isNotEmpty()) real
+        if (real.isNotEmpty() || offset > 0) real
         else synthesizeAlbumsFromAudio(userId, sortBy = "SortName", order = "Ascending", limit = size, offset = offset)
     }
 
@@ -196,19 +196,19 @@ class EmbyRepository @Inject constructor(
         if (artistId.startsWith(SYNTHETIC_ARTIST_PREFIX)) {
             val artistName = java.net.URLDecoder.decode(
                 artistId.removePrefix(SYNTHETIC_ARTIST_PREFIX),
-                Charsets.UTF_8,
+                "UTF-8",
             )
             // No MusicAlbum entities — group this artist's Audio items by Album tag.
             val audio = audioItemsByArtist(userId, artistName)
             val grouped = LinkedHashMap<String, MutableList<EmbyItem>>()
             for (item in audio) {
-                val album = item.Album?.takeIf { it.isNotBlank() } ?: "(未命名专辑)"
+                val album = item.Album?.takeIf { it.isNotBlank() } ?: UNNAMED_ALBUM
                 grouped.getOrPut(album.lowercase()) { mutableListOf() } += item
             }
             return@outcome grouped.entries.map { (_, tracks) ->
-                val albumName = tracks.firstNotNullOfOrNull { it.Album } ?: "(未命名专辑)"
+                val albumName = tracks.firstNotNullOfOrNull { it.Album?.takeIf { a -> a.isNotBlank() } } ?: UNNAMED_ALBUM
                 Album(
-                    id = SYNTHETIC_ALBUM_PREFIX + java.net.URLEncoder.encode(albumName, Charsets.UTF_8),
+                    id = SYNTHETIC_ALBUM_PREFIX + java.net.URLEncoder.encode(albumName, "UTF-8"),
                     name = albumName,
                     artist = artistName,
                     artistId = artistId,
@@ -233,14 +233,10 @@ class EmbyRepository @Inject constructor(
 
     override suspend fun albumSongs(albumId: String): Outcome<AlbumWithSongs> = outcome {
         val userId = requireUserId()
-        // Synthetic albums (orphan audio grouped by Album tag) use a
-        // "synthetic:<urlEncodedAlbumName>" id; detect and resolve by
-        // filtering Audio items with that Album tag instead of a real
-        // MusicAlbum lookup.
         if (albumId.startsWith(SYNTHETIC_ALBUM_PREFIX)) {
             val albumName = java.net.URLDecoder.decode(
                 albumId.removePrefix(SYNTHETIC_ALBUM_PREFIX),
-                Charsets.UTF_8,
+                "UTF-8",
             )
             val tracks = audioItemsInAlbum(userId, albumName).map { it.toSongDomain() }
             val synthAlbum = tracks.firstOrNull()?.let {
@@ -372,7 +368,7 @@ class EmbyRepository @Inject constructor(
         data class Group(val name: String, val artist: String?, val cover: String?, val tracks: MutableList<EmbyItem>)
         val groups = LinkedHashMap<String, Group>()
         for (item in audio) {
-            val name = item.Album?.takeIf { it.isNotBlank() } ?: "(未命名专辑)"
+            val name = item.Album?.takeIf { it.isNotBlank() } ?: UNNAMED_ALBUM
             val key = name.lowercase()
             val g = groups.getOrPut(key) {
                 Group(
@@ -387,7 +383,7 @@ class EmbyRepository @Inject constructor(
         return groups.values.drop(offset).take(limit).map { g ->
             val totalSec = g.tracks.sumOf { ((it.RunTimeTicks ?: 0L) / 10_000_000L).toInt() }
             Album(
-                id = SYNTHETIC_ALBUM_PREFIX + java.net.URLEncoder.encode(g.name, Charsets.UTF_8),
+                id = SYNTHETIC_ALBUM_PREFIX + java.net.URLEncoder.encode(g.name, "UTF-8"),
                 name = g.name,
                 artist = g.artist ?: "(未知艺术家)",
                 artistId = null,
@@ -436,7 +432,7 @@ class EmbyRepository @Inject constructor(
         }
         return groups.values.map { g ->
             Artist(
-                id = SYNTHETIC_ARTIST_PREFIX + java.net.URLEncoder.encode(g.name, Charsets.UTF_8),
+                id = SYNTHETIC_ARTIST_PREFIX + java.net.URLEncoder.encode(g.name, "UTF-8"),
                 name = g.name,
                 albumCount = g.albums.size,
                 coverArt = g.cover,
@@ -470,7 +466,10 @@ class EmbyRepository @Inject constructor(
             sortBy = "ParentIndexNumber,IndexNumber,SortName",
             sortOrder = "Ascending",
         ).Items
-        return all.filter { (it.Album ?: "").equals(albumName, ignoreCase = true) }
+        return all.filter { item ->
+            val effectiveAlbum = item.Album?.takeIf { it.isNotBlank() } ?: UNNAMED_ALBUM
+            effectiveAlbum.equals(albumName, ignoreCase = true)
+        }
     }
 
     // ---- Domain mapping ----
@@ -534,7 +533,8 @@ class EmbyRepository @Inject constructor(
     )
 
     private companion object {
-        const val CLIENT_VERSION = "0.4.4"
+        const val CLIENT_VERSION = "0.5.0"
+        const val UNNAMED_ALBUM = "(未命名专辑)"
         const val SYNTHETIC_ALBUM_PREFIX = "synthetic-album:"
         const val SYNTHETIC_ARTIST_PREFIX = "synthetic-artist:"
     }

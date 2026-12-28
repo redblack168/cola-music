@@ -7,27 +7,17 @@ import com.colamusic.core.lyrics.normalize.TextNormalizer
 import com.colamusic.core.model.Lyrics
 import com.colamusic.core.model.LyricsSource
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.max
 
-/**
- * Walks every enabled provider, scores every returned candidate, and picks the
- * best one. No short-circuit — for Chinese catalog that LRCLIB doesn't cover,
- * the right answer is often on NetEase, and for pop hits both might return a
- * candidate and we want the better one.
- *
- * Scoring:
- *   score = 0.45*titleSim + 0.30*artistSim + 0.15*albumSim + 0.10*durationProximity
- *   synced lyrics get +0.05 bonus
- *
- * The minimum score is intentionally loose (0.40) so CJK normalization edge
- * cases — T↔S still-mismatched chars, full/half-width, leading-numeric disc
- * marks — don't cause complete-fail when a provider clearly returned the
- * right song.
- */
 @Singleton
 class LyricsResolver @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -36,23 +26,15 @@ class LyricsResolver @Inject constructor(
     private val enabledGate: LyricsSourcesEnabled,
 ) {
 
-    /**
-     * Returns every candidate from every enabled provider, sorted best-first
-     * by score. Used by the manual lyrics picker so the user can override the
-     * auto-pick — see [LyricsRepository.candidatesFor].
-     */
     suspend fun allCandidates(request: LyricsRequest): List<Pair<LyricsCandidate, Float>> {
         val enabled = providers.filter { enabledGate.isEnabled(it.source) }
             .sortedByDescending { it.providerPriority() }
         if (enabled.isEmpty()) return emptyList()
-        val out = ArrayList<Pair<LyricsCandidate, Float>>(16)
-        for (p in enabled) {
-            val candidates = runCatching {
-                withContext(Dispatchers.IO) { p.lookup(request) }
-            }.getOrDefault(emptyList())
-            for (c in candidates) out.add(c to score(request, c).total)
+        val fetched = fetchConcurrently(enabled, request)
+        return withContext(Dispatchers.Default) {
+            fetched.map { c -> c to score(request, c).total }
+                .sortedByDescending { it.second }
         }
-        return out.sortedByDescending { it.second }
     }
 
     suspend fun resolve(request: LyricsRequest): Lyrics? {
@@ -67,35 +49,16 @@ class LyricsResolver @Inject constructor(
             "resolving \"${request.title}\" / \"${request.artist}\" across ${enabledProviders.size} providers",
         )
 
-        val allScored = ArrayList<Scored>(16)
-        for (p in enabledProviders) {
-            // Provider lookups hit the network via OkHttp.execute() which is
-            // synchronous. The resolver is called from the player-scope
-            // coroutine on Main.immediate, so the execute() throws
-            // NetworkOnMainThreadException (message: null, instant failure) —
-            // exactly the "0 ms miss" we saw on the Fold 7 logcat.
-            val candidates = runCatching {
-                withContext(Dispatchers.IO) { p.lookup(request) }
-            }
-                .onFailure {
-                    Logx.w(
+        val candidates = fetchConcurrently(enabledProviders, request)
+        val allScored = withContext(Dispatchers.Default) {
+            candidates.map { c ->
+                score(request, c).also { scored ->
+                    Logx.d(
                         "resolver",
-                        "provider ${p.source} failed: ${it::class.java.simpleName}: ${it.message}",
+                        "${c.source} candidate score=${"%.3f".format(scored.total)} " +
+                            "title=\"${c.title}\" artist=\"${c.artist}\" synced=${c.isSynced}",
                     )
                 }
-                .getOrDefault(emptyList())
-            if (candidates.isEmpty()) {
-                Logx.d("resolver", "${p.source}: no candidates")
-                continue
-            }
-            candidates.forEach { c ->
-                val scored = score(request, c)
-                allScored.add(scored)
-                Logx.d(
-                    "resolver",
-                    "${p.source} candidate score=${"%.3f".format(scored.total)} " +
-                        "title=\"${c.title}\" artist=\"${c.artist}\" synced=${c.isSynced}",
-                )
             }
         }
 
@@ -103,8 +66,7 @@ class LyricsResolver @Inject constructor(
             Logx.i("resolver", "no candidates returned by any provider for songId=${request.songId}")
             return null
         }
-        val sorted = allScored.sortedByDescending { it.total }
-        val best = sorted.first()
+        val best = allScored.maxBy { it.total }
 
         Logx.i(
             "resolver",
@@ -129,6 +91,29 @@ class LyricsResolver @Inject constructor(
             fetchedAtMs = System.currentTimeMillis(),
             raw = best.candidate.raw,
         )
+    }
+
+    private suspend fun fetchConcurrently(
+        enabledProviders: List<LyricsProvider>,
+        request: LyricsRequest,
+    ): List<LyricsCandidate> = coroutineScope {
+        enabledProviders.map { p ->
+            async(Dispatchers.IO) {
+                try {
+                    withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        p.lookup(request)
+                    }.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logx.w(
+                        "resolver",
+                        "provider ${p.source} failed: ${e::class.java.simpleName}: ${e.message}",
+                    )
+                    emptyList()
+                }
+            }
+        }.awaitAll().flatten()
     }
 
     private fun score(req: LyricsRequest, c: LyricsCandidate): Scored {
@@ -167,6 +152,7 @@ class LyricsResolver @Inject constructor(
 
     companion object {
         private const val THRESHOLD_MINIMUM = 0.40f
+        private const val PROVIDER_TIMEOUT_MS = 8_000L
     }
 }
 

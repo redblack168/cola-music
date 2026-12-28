@@ -39,7 +39,7 @@ class AlbumSyncWorker @AssistedInject constructor(
                 is Outcome.Success -> page.value
                 is Outcome.Failure -> {
                     Logx.w("sync", "album sync failed at offset=$offset: ${page.message}")
-                    return if (offset == 0) Result.retry() else Result.success()
+                    return if (runAttemptCount < 3) Result.retry() else Result.success()
                 }
             }
             if (items.isEmpty()) break

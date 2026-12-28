@@ -33,19 +33,53 @@ object NetworkModule {
         coerceInputValues = true
     }
 
+    private fun debugLogger(debugLevel: HttpLoggingInterceptor.Level): HttpLoggingInterceptor =
+        HttpLoggingInterceptor().apply {
+            level = if (BuildConfig.DEBUG) debugLevel else HttpLoggingInterceptor.Level.NONE
+            redactHeader("Authorization")
+            redactHeader("X-Plex-Token")
+            redactHeader("X-Emby-Token")
+            redactHeader("X-Emby-Authorization")
+        }
+
     @Provides @Singleton
     fun okHttp(store: SessionStore): OkHttpClient {
-        val logger = HttpLoggingInterceptor().apply {
-            // Keep BODY off in release; HEADERS is useful for debug but excludes secrets
-            // because auth token is URL-encoded params, they show — acceptable for LAN debug.
-            level = HttpLoggingInterceptor.Level.BASIC
-        }
         return OkHttpClient.Builder()
-            .addInterceptor(SubsonicAuthInterceptor { store.current.value })
-            .addInterceptor(logger)
+            .addInterceptor(SubsonicAuthInterceptor { store.configForAuth() })
+            .addInterceptor(debugLogger(HttpLoggingInterceptor.Level.BASIC))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /**
+     * Clean client for long-lived media streaming (Media3/ExoPlayer) and offline
+     * file downloads. Has NO auth-rewriting interceptor and NO overall callTimeout
+     * so long FLAC streams and large offline downloads are never aborted at 60s.
+     */
+    @Provides @Singleton @Named("streaming")
+    fun streamingOkHttp(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    /**
+     * Clean client for third-party APIs (LRCLIB, NetEase, QQ lyrics, GitHub Releases).
+     * Never runs Subsonic/Emby/Plex auth interceptors.
+     */
+    @Provides @Singleton @Named("plain")
+    fun plainOkHttp(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .addInterceptor(debugLogger(HttpLoggingInterceptor.Level.BASIC))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -64,11 +98,6 @@ object NetworkModule {
     fun subsonicApi(retrofit: Retrofit): SubsonicApi = retrofit.create(SubsonicApi::class.java)
 
     // ---- Plex: separate OkHttp + Retrofit stack ----
-    // Reason: Plex auth is a per-request header bundle (X-Plex-Token,
-    // X-Plex-Client-Identifier, etc.) — completely different from
-    // SubsonicAuthInterceptor's URL-rewrite-with-salted-MD5 scheme.
-    // Keeping the clients separate avoids one interceptor polluting
-    // requests destined for the other backend.
 
     @Provides @Singleton
     fun plexAuthInterceptor(store: PlexSessionStore): PlexAuthInterceptor =
@@ -76,23 +105,12 @@ object NetworkModule {
 
     @Provides @Singleton @Named("plex")
     fun plexOkHttp(plexAuth: PlexAuthInterceptor): OkHttpClient {
-        val logger = HttpLoggingInterceptor().apply {
-            // HEADERS so we can see the rewritten URL and token headers
-            // in logcat during Plex bring-up. Token is on-device only;
-            // it's not a secret we're worried about leaking into logcat.
-            level = HttpLoggingInterceptor.Level.HEADERS
-        }
         return OkHttpClient.Builder()
             .addInterceptor(plexAuth)
-            .addInterceptor(logger)
+            .addInterceptor(debugLogger(HttpLoggingInterceptor.Level.HEADERS))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
-            // Plex keeps HTTP/1.1 + Keep-Alive with a 20s timeout. OkHttp's
-            // default connection pool can cache a closed connection and
-            // reuse it → "Socket closed" on the next call. Disable retry
-            // here is wrong; instead force new connection for the cross-host
-            // switch (plex.tv HTTPS → LAN HTTP) by not pooling.
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -100,9 +118,6 @@ object NetworkModule {
     @Provides @Singleton @Named("plex")
     fun plexRetrofit(@Named("plex") client: OkHttpClient, json: Json): Retrofit =
         Retrofit.Builder()
-            // Placeholder — the interceptor rewrites scheme/host/port to
-            // PlexConfig.baseUrl. plex.tv sign-in goes through @Url so it
-            // bypasses the rewrite.
             .baseUrl("http://127.0.0.1/")
             .client(client)
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
@@ -113,9 +128,6 @@ object NetworkModule {
         retrofit.create(PlexApi::class.java)
 
     // ---- Emby: separate OkHttp + Retrofit stack ----
-    // Emby uses an `X-Emby-Token` header + `api_key` query param, injected
-    // by EmbyAuthInterceptor. Keep separate from Subsonic/Plex so the
-    // interceptor fires only on Emby requests.
 
     @Provides @Singleton
     fun embyAuthInterceptor(store: EmbySessionStore): EmbyAuthInterceptor =
@@ -126,12 +138,9 @@ object NetworkModule {
 
     @Provides @Singleton @Named("emby")
     fun embyOkHttp(embyAuth: EmbyAuthInterceptor): OkHttpClient {
-        val logger = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.HEADERS
-        }
         return OkHttpClient.Builder()
             .addInterceptor(embyAuth)
-            .addInterceptor(logger)
+            .addInterceptor(debugLogger(HttpLoggingInterceptor.Level.HEADERS))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)

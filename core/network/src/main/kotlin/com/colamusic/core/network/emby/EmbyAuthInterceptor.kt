@@ -29,16 +29,32 @@ class EmbyAuthInterceptor @Inject constructor(
         val original = chain.request()
 
         val activeConfig = configSource()
-        val baseUrlString = activeConfig?.baseUrl ?: pendingBaseUrl() ?: return chain.proceed(original)
-        val target = runCatching { baseUrlString.toHttpUrl() }.getOrElse {
+        val baseUrlString = activeConfig?.baseUrl ?: pendingBaseUrl()
+            ?: return okhttp3.Response.Builder()
+                .request(original)
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(401)
+                .message("No Emby session")
+                .body(okhttp3.ResponseBody.Companion.run { "".toResponseBody(null) })
+                .build()
+        val target = runCatching { baseUrlString.trimEnd('/').toHttpUrl() }.getOrElse {
             Logx.w("emby", "Bad baseUrl: $baseUrlString")
-            return chain.proceed(original)
+            throw java.io.IOException("Invalid Emby server URL: $baseUrlString", it)
+        }
+
+        val basePrefix = target.encodedPath.trimEnd('/')
+        val originalPath = original.url.encodedPath
+        val prefixedPath = if (basePrefix.isBlank() || originalPath.startsWith("$basePrefix/")) {
+            originalPath
+        } else {
+            basePrefix + originalPath
         }
 
         val rewrittenBuilder = original.url.newBuilder()
             .scheme(target.scheme)
             .host(target.host)
             .port(target.port)
+            .encodedPath(prefixedPath)
 
         // If we have an access token, attach it both ways.
         val token = activeConfig?.accessToken

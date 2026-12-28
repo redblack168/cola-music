@@ -1,8 +1,6 @@
 package com.colamusic.core.network
 
 import android.content.Context
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,16 +19,16 @@ import javax.inject.Singleton
 class SessionStore @Inject constructor(
     @ApplicationContext context: Context,
 ) {
-    private val prefs = EncryptedSharedPreferences.create(
-        context,
-        PREF_FILE,
-        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
+    private val prefs = SecurePrefs.open(context, PREF_FILE)
 
     private val _current = MutableStateFlow(load())
     val current: StateFlow<SubsonicConfig?> = _current.asStateFlow()
+
+    /** Probe-only config used during login before ping succeeds. */
+    @Volatile private var pending: SubsonicConfig? = null
+
+    fun configForAuth(): SubsonicConfig? = pending ?: _current.value
+    fun setPending(config: SubsonicConfig?) { pending = config }
 
     fun isLoggedIn(): Boolean = _current.value != null
 
@@ -40,11 +38,13 @@ class SessionStore @Inject constructor(
             .putString(KEY_USER, config.username)
             .putString(KEY_PASSWORD, config.password)
             .apply()
+        pending = null
         _current.value = config
     }
 
     fun clear() {
         prefs.edit().clear().apply()
+        pending = null
         _current.value = null
     }
 

@@ -138,18 +138,23 @@ class PlexRepository @Inject constructor(
 
     override suspend fun starred(): Outcome<SearchResult> = outcome {
         val key = requireSection()
-        // Plex doesn't have "starred" — approximate as user-rated albums >= 8 (4 stars).
+        // Plex doesn't have "starred" — approximate as user-rated items >= 5.0 (matches toAlbumDomain/toSongDomain).
         val albums = api.sectionAll(
-            key, type = TYPE_ALBUM, sort = "userRating:desc", start = 0, size = 50,
-        ).container.metadata.filter { (it.userRating ?: 0.0) >= 8.0 }
+            key, type = TYPE_ALBUM, sort = "userRating:desc", start = 0, size = 100,
+        ).container.metadata.filter { (it.userRating ?: 0.0) >= STAR_RATING_THRESHOLD }
             .map { it.toAlbumDomain() }
 
         val artists = api.sectionAll(
-            key, type = TYPE_ARTIST, sort = "userRating:desc", start = 0, size = 50,
-        ).container.metadata.filter { (it.userRating ?: 0.0) >= 8.0 }
+            key, type = TYPE_ARTIST, sort = "userRating:desc", start = 0, size = 100,
+        ).container.metadata.filter { (it.userRating ?: 0.0) >= STAR_RATING_THRESHOLD }
             .map { it.toArtistDomain() }
 
-        SearchResult(artists = artists, albums = albums, songs = emptyList())
+        val songs = api.sectionAll(
+            key, type = TYPE_TRACK, sort = "userRating:desc", start = 0, size = 200,
+        ).container.metadata.filter { (it.userRating ?: 0.0) >= STAR_RATING_THRESHOLD }
+            .map { it.toSongDomain() }
+
+        SearchResult(artists = artists, albums = albums, songs = songs)
     }
 
     override suspend fun allAlbumsByName(size: Int, offset: Int): Outcome<List<Album>> = outcome {
@@ -287,8 +292,8 @@ class PlexRepository @Inject constructor(
             title = title,
             album = parentTitle,
             albumId = parentRatingKey,
-            artist = grandparentTitle ?: parentTitle,
-            artistId = grandparentRatingKey ?: parentRatingKey,
+            artist = grandparentTitle,
+            artistId = grandparentRatingKey,
             track = index,
             disc = parentIndex,
             duration = ((duration ?: firstMedia?.duration ?: 0L) / 1000L).toInt(),
@@ -300,7 +305,7 @@ class PlexRepository @Inject constructor(
             suffix = firstPart?.file?.substringAfterLast('.', ""),
             size = firstPart?.size,
             coverArt = thumb ?: parentThumb ?: grandparentThumb,
-            starred = (userRating ?: 0.0) >= 5.0,
+            starred = (userRating ?: 0.0) >= STAR_RATING_THRESHOLD,
             path = firstPart?.key,
         )
     }
@@ -320,5 +325,6 @@ class PlexRepository @Inject constructor(
         const val TYPE_ARTIST = 8
         const val TYPE_ALBUM = 9
         const val TYPE_TRACK = 10
+        const val STAR_RATING_THRESHOLD = 5.0
     }
 }

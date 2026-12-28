@@ -30,13 +30,15 @@ class SubsonicAuthInterceptor(
             return chain.proceed(original)
         }
 
-        // If there's no Subsonic session but something tried to hit a
-        // /rest/ URL anyway (e.g. the NavidromeLyricsProvider firing after
-        // the user switched to a Plex session), synthesize a 401 instead
-        // of throwing. Throwing from an async OkHttp dispatcher escapes
-        // as a fatal uncaught exception in some code paths (Media3's
-        // OkHttpDataSource is one); a Response lets the caller handle it
-        // like any ordinary HTTP failure.
+        // Pre-signed URLs built via SubsonicUrls (e.g. cover art, streams, downloads)
+        // already carry u/t/s and the reverse-proxy prefix — do not rewrite or double-sign them.
+        if (original.url.queryParameter("u") != null &&
+            original.url.queryParameter("t") != null &&
+            original.url.queryParameter("s") != null
+        ) {
+            return chain.proceed(original)
+        }
+
         val cfg = sessionProvider() ?: return Response.Builder()
             .request(original)
             .protocol(Protocol.HTTP_1_1)
@@ -46,7 +48,7 @@ class SubsonicAuthInterceptor(
             .build()
 
         val baseHttpUrl = cfg.baseUrl.trimEnd('/').toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("Invalid server URL: ${cfg.baseUrl}")
+            ?: throw java.io.IOException("Invalid server URL: ${cfg.baseUrl}")
         val salt = randomHex(16)
         val token = md5Hex(cfg.password + salt)
 
@@ -62,10 +64,11 @@ class SubsonicAuthInterceptor(
             .addQueryParameter("f", "json")
             .build()
         // Preserve base URL's path prefix (e.g. if Navidrome is reverse-proxied under /music)
-        val prefixedPath = if (baseHttpUrl.encodedPath.isBlank() || baseHttpUrl.encodedPath == "/") {
+        val basePrefix = baseHttpUrl.encodedPath.trimEnd('/')
+        val prefixedPath = if (basePrefix.isBlank() || rewritten.encodedPath.startsWith("$basePrefix/")) {
             rewritten.encodedPath
         } else {
-            baseHttpUrl.encodedPath.trimEnd('/') + rewritten.encodedPath
+            basePrefix + rewritten.encodedPath
         }
         val finalUrl = rewritten.newBuilder().encodedPath(prefixedPath).build()
 

@@ -7,10 +7,14 @@ import com.colamusic.core.database.entity.LyricCacheEntity
 import com.colamusic.core.model.Lyrics
 import com.colamusic.core.model.LyricsSource
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -25,20 +29,10 @@ class LyricsRepository @Inject constructor(
 
     private val dir: File by lazy { File(context.filesDir, "lyrics").apply { mkdirs() } }
 
-    /** songId of the track the player considers active. Resolver completions
-     *  for any other songId are persisted to disk but NOT published to
-     *  [_current], so a slow lookup for song A can't overwrite the live
-     *  lyrics flow after the user has moved on to song B. Set by
-     *  [setActiveSong] from PlayerController on every track change. */
     @Volatile private var activeSongId: String? = null
 
-    /** Tells the repo which song the player is on right now. Lookups whose
-     *  songId doesn't match this at completion time are silently dropped
-     *  (still cached on disk, just not published). */
     fun setActiveSong(songId: String?) {
         activeSongId = songId
-        // Drop the visible flow so the UI doesn't briefly show the previous
-        // song's lyrics during the transition.
         if (_current.value?.songId != songId) _current.value = null
     }
 
@@ -56,7 +50,12 @@ class LyricsRepository @Inject constructor(
 
         if (!forceRefresh) {
             dao.find(request.songId)?.let { cached ->
-                if (cached.expiresAtMs > now && cached.bodyPath != null) {
+                if (cached.expiresAtMs > now) {
+                    if (cached.bodyPath == null) {
+                        // Negative cache hit (instrumental / previously unmatched within MISS_TTL_MS)
+                        publishIfStillActive(null, request.songId)
+                        return null
+                    }
                     val parsed = readCached(cached)
                     if (parsed != null) {
                         publishIfStillActive(parsed, request.songId)
@@ -93,8 +92,6 @@ class LyricsRepository @Inject constructor(
         return loadFor(request, forceRefresh = true)
     }
 
-    /** Returns every candidate from every enabled provider, best-first.
-     *  Used by the manual-pick UI when the auto-resolver chose wrong. */
     suspend fun candidatesFor(request: LyricsRequest): List<LyricsCandidateView> =
         resolver.allCandidates(request).map { (c, score) ->
             LyricsCandidateView(
@@ -112,35 +109,31 @@ class LyricsRepository @Inject constructor(
             )
         }
 
-    /** User picked a specific candidate from the list — write it as the
-     *  authoritative cache entry for [songId] and emit it. */
     suspend fun useCandidate(songId: String, view: LyricsCandidateView) {
         val lyrics = Lyrics(
             songId = songId,
             source = view.source,
             isSynced = view.isSynced,
             lines = view.lines,
-            confidence = 1f,           // user-picked is canonical
+            confidence = 1f,
             fetchedAtMs = System.currentTimeMillis(),
             raw = view.raw,
         )
         dao.delete(songId)
         persist(lyrics)
-        // User explicitly picked this — show it immediately even if the
-        // active song id has technically already moved on.
         _current.value = lyrics
     }
 
     fun clearCurrent() { _current.value = null }
 
-    private fun readCached(entity: LyricCacheEntity): Lyrics? {
-        val path = entity.bodyPath ?: return null
-        val file = File(dir, path)
-        if (!file.exists()) return null
-        val raw = runCatching { file.readText() }.getOrNull() ?: return null
+    private suspend fun readCached(entity: LyricCacheEntity): Lyrics? = withContext(Dispatchers.IO) {
+        val path = entity.bodyPath ?: return@withContext null
+        val file = safeFile(path) ?: return@withContext null
+        if (!file.exists()) return@withContext null
+        val raw = runCatching { file.readText() }.getOrNull() ?: return@withContext null
         val parsed = LrcParser.parse(raw)
         val source = runCatching { LyricsSource.valueOf(entity.source) }.getOrDefault(LyricsSource.None)
-        return Lyrics(
+        Lyrics(
             songId = entity.songId,
             source = source,
             isSynced = entity.isSynced && parsed.synced,
@@ -151,44 +144,62 @@ class LyricsRepository @Inject constructor(
         )
     }
 
-    private fun persist(lyrics: Lyrics) {
-        val file = File(dir, "${lyrics.songId}.lrc")
+    private suspend fun persist(lyrics: Lyrics) {
+        val fileName = "${safeFileStem(lyrics.songId)}.lrc"
         val body = lyrics.raw ?: lyrics.lines.joinToString("\n") {
             val t = it.timeMs
             if (t != null) "[${fmt(t)}]${it.text}" else it.text
         }
-        runCatching { file.writeText(body) }
-            .onFailure { Logx.w("lyr/cache", "write failed: ${it.message}") }
+        val written = withContext(Dispatchers.IO) {
+            val file = safeFile(fileName) ?: return@withContext false
+            runCatching {
+                file.writeText(body)
+                true
+            }.onFailure {
+                Logx.w("lyr/cache", "write failed: ${it.message}")
+            }.getOrDefault(false)
+        }
 
         val now = System.currentTimeMillis()
         runCatching {
-            dao.let { d ->
-                kotlinx.coroutines.runBlocking {
-                    d.upsert(
-                        LyricCacheEntity(
-                            songId = lyrics.songId,
-                            source = lyrics.source.name,
-                            isSynced = lyrics.isSynced,
-                            confidence = lyrics.confidence,
-                            fetchedAtMs = now,
-                            expiresAtMs = now + HIT_TTL_MS,
-                            bodyPath = file.name,
-                            note = null,
-                        )
-                    )
-                }
-            }
+            dao.upsert(
+                LyricCacheEntity(
+                    songId = lyrics.songId,
+                    source = lyrics.source.name,
+                    isSynced = lyrics.isSynced,
+                    confidence = lyrics.confidence,
+                    fetchedAtMs = now,
+                    expiresAtMs = now + HIT_TTL_MS,
+                    bodyPath = if (written) fileName else null,
+                    note = null,
+                )
+            )
         }
     }
 
-    private fun fmt(ms: Long): String {
-        val m = ms / 60_000
-        val s = (ms % 60_000) / 1_000.0
-        return "%02d:%05.2f".format(m, s)
+    private fun safeFile(name: String): File? {
+        val f = File(dir, name)
+        val rootPath = dir.canonicalPath
+        val filePath = runCatching { f.canonicalPath }.getOrNull() ?: return null
+        return if (filePath.startsWith(rootPath + File.separator)) f else null
     }
 
-    private companion object {
+    internal companion object {
         const val HIT_TTL_MS = 30L * 24 * 60 * 60 * 1_000
         const val MISS_TTL_MS = 6L * 60 * 60 * 1_000
+        private val SAFE_STEM = Regex("^[A-Za-z0-9_-]{1,80}$")
+
+        internal fun fmt(ms: Long): String {
+            val m = ms / 60_000
+            val s = (ms % 60_000) / 1_000.0
+            return String.format(Locale.ROOT, "%02d:%05.2f", m, s)
+        }
+
+        internal fun safeFileStem(songId: String): String {
+            if (SAFE_STEM.matches(songId)) return songId
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(songId.toByteArray(Charsets.UTF_8))
+            return "h_" + digest.joinToString("") { "%02x".format(it) }
+        }
     }
 }

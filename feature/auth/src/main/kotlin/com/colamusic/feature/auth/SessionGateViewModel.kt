@@ -1,6 +1,7 @@
 package com.colamusic.feature.auth
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.colamusic.core.network.SessionStore
 import com.colamusic.core.network.emby.EmbySessionStore
 import com.colamusic.core.network.plex.PlexSessionStore
@@ -9,9 +10,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
 import javax.inject.Inject
 
 @HiltViewModel
@@ -20,7 +18,6 @@ class SessionGateViewModel @Inject constructor(
     plex: PlexSessionStore,
     emby: EmbySessionStore,
 ) : ViewModel() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** Logged in if ANY backend has a saved session. */
     val isLoggedIn: StateFlow<Boolean> = combine(
@@ -28,8 +25,8 @@ class SessionGateViewModel @Inject constructor(
     ) { s, p, e ->
         s != null || p != null || e != null
     }.stateIn(
-        scope,
-        SharingStarted.Eagerly,
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
         subsonic.current.value != null
             || plex.current.value != null
             || emby.current.value != null,

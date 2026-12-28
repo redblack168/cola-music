@@ -1,5 +1,7 @@
 package com.colamusic.core.database.search
 
+import androidx.room.withTransaction
+import com.colamusic.core.database.ColaDatabase
 import com.colamusic.core.database.dao.AlbumSearchDao
 import com.colamusic.core.database.dao.CachedAlbumDao
 import com.colamusic.core.database.entity.AlbumSearchEntity
@@ -9,17 +11,25 @@ import javax.inject.Singleton
 
 /**
  * Adapts CachedAlbumEntity → AlbumSearchEntity rows and persists both tables
- * in lock-step. Call [upsertBatch] from the library sync worker.
+ * atomically in lock-step without duplicating FTS4 rows.
  */
 @Singleton
 class AlbumSearchIndexer @Inject constructor(
+    private val db: ColaDatabase,
     private val cachedAlbumDao: CachedAlbumDao,
     private val searchDao: AlbumSearchDao,
 ) {
     suspend fun upsertBatch(entities: List<CachedAlbumEntity>) {
         if (entities.isEmpty()) return
-        cachedAlbumDao.upsertAll(entities)
-        searchDao.upsertAll(entities.map { it.toSearchRow() })
+        db.withTransaction {
+            cachedAlbumDao.upsertAll(entities)
+            // FTS4 uses auto-generated rowid; remove prior index rows for these albumIds first
+            // so periodic syncs don't duplicate entries and bloat the FTS table.
+            entities.map { it.id }.chunked(500).forEach { chunk ->
+                searchDao.deleteByAlbumIds(chunk)
+            }
+            searchDao.upsertAll(entities.map { it.toSearchRow() })
+        }
     }
 
     private fun CachedAlbumEntity.toSearchRow() = AlbumSearchEntity(
@@ -33,7 +43,9 @@ class AlbumSearchIndexer @Inject constructor(
     )
 
     suspend fun clear() {
-        cachedAlbumDao.clear()
-        searchDao.clear()
+        db.withTransaction {
+            cachedAlbumDao.clear()
+            searchDao.clear()
+        }
     }
 }

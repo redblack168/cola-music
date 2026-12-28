@@ -1,8 +1,7 @@
 package com.colamusic.core.network.emby
 
 import android.content.Context
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import com.colamusic.core.network.SecurePrefs
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,13 +21,7 @@ import javax.inject.Singleton
 class EmbySessionStore @Inject constructor(
     @ApplicationContext context: Context,
 ) {
-    private val prefs = EncryptedSharedPreferences.create(
-        context,
-        PREF_FILE,
-        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
+    private val prefs = SecurePrefs.open(context, PREF_FILE)
 
     private val _current = MutableStateFlow(load())
     val current: StateFlow<EmbyConfig?> = _current.asStateFlow()

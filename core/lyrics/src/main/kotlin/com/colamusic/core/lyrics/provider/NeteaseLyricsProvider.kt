@@ -12,22 +12,16 @@ import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
-/**
- * NetEase Cloud Music — unofficial API. OFF by default; user opt-in via settings.
- *
- * Endpoints used (public, unofficial):
- *   GET https://music.163.com/api/search/pc?s=<title>+<artist>&type=1&limit=5
- *   GET https://music.163.com/api/song/lyric?id=<songId>&lv=1&kv=1&tv=-1
- *
- * Rate limit: client-side throttle + circuit breaker on 4xx/5xx. This provider
- * may break without notice if the upstream API changes.
- */
 @Singleton
 class NeteaseLyricsProvider @Inject constructor(
-    private val client: OkHttpClient,
+    @Named("plain") private val client: OkHttpClient,
     private val json: Json,
     private val normalizer: TextNormalizer,
 ) : LyricsProvider {
@@ -68,7 +62,7 @@ class NeteaseLyricsProvider @Inject constructor(
                 .addQueryParameter("kv", "1")
                 .addQueryParameter("tv", "-1")
                 .build().toString()
-            val body = fetch(lyricUrl) ?: continue
+            val body = runCatching { fetch(lyricUrl) }.getOrNull() ?: continue
             val lyric = runCatching { json.decodeFromString(LyricEnvelope.serializer(), body) }
                 .getOrNull() ?: continue
             val lrc = lyric.lrc?.lyric ?: continue
@@ -93,11 +87,11 @@ class NeteaseLyricsProvider @Inject constructor(
 
     private fun fetch(url: String): String? {
         val req = Request.Builder().url(url)
-            .header("User-Agent", "Mozilla/5.0 (compatible; cola-music/0.1.0)")
+            .header("User-Agent", "Mozilla/5.0 (compatible; cola-music/0.5.0)")
             .header("Referer", "https://music.163.com/")
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
+            if (!resp.isSuccessful) throw IOException("NetEase HTTP ${resp.code}")
             return resp.body?.string()
         }
     }
@@ -120,15 +114,14 @@ class NeteaseLyricsProvider @Inject constructor(
         private val failThreshold: Int = 3,
         private val coolDownMs: Long = 60_000L,
     ) {
-        @Volatile private var failures = 0
-        @Volatile private var openUntil = 0L
-        fun allow(): Boolean = System.currentTimeMillis() >= openUntil
-        fun success() { failures = 0 }
+        private val failures = AtomicInteger(0)
+        private val openUntil = AtomicLong(0L)
+        fun allow(): Boolean = System.currentTimeMillis() >= openUntil.get()
+        fun success() { failures.set(0) }
         fun fail() {
-            failures++
-            if (failures >= failThreshold) {
-                openUntil = System.currentTimeMillis() + coolDownMs
-                failures = 0
+            if (failures.incrementAndGet() >= failThreshold) {
+                openUntil.set(System.currentTimeMillis() + coolDownMs)
+                failures.set(0)
             }
         }
     }

@@ -3,28 +3,34 @@ package com.colamusic
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.material3.MaterialTheme
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.navigation.compose.rememberNavController
 import com.colamusic.core.player.MusicService
 import com.colamusic.core.player.PlayerController
+import com.colamusic.core.ui.ProvideAdaptiveLayout
+import com.colamusic.ui.AppearanceMode
 import com.colamusic.ui.ColaPalette
 import com.colamusic.ui.ColaTheme
-import com.colamusic.ui.ProvideAdaptiveLayout
 import com.colamusic.ui.ThemePreferences
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 
 @AndroidEntryPoint
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
 
     @Inject lateinit var themePrefs: ThemePreferences
     @Inject lateinit var playerController: PlayerController
@@ -42,13 +48,6 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* granted or not — foreground playback still works, just no visible notification */ }
 
-    /**
-     * Ticks every time the activity receives an Intent carrying
-     * [MusicService.EXTRA_OPEN_NOW_PLAYING]. `ColaAppContent` observes it and
-     * pushes the Now Playing route. A monotonic counter is used (instead of a
-     * Boolean) so consecutive taps on the media notification still fire even
-     * when the user has since navigated away.
-     */
     private val openNowPlayingTick = MutableStateFlow(0)
     private val openNowPlayingFlow: StateFlow<Int> = openNowPlayingTick.asStateFlow()
 
@@ -59,20 +58,37 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         maybeRequestNotificationPermission()
         consumeOpenNowPlayingExtra(intent)
-        // Eagerly bind to MusicService's MediaSession so that if the
-        // process was killed while playback continued (foreground service
-        // notification kept alive), reopening the app — including via the
-        // "tap notification" dynamic-island flow — finds an already-wired
-        // controller and the UI immediately shows the live song / state.
-        // PlayerController.connect() is idempotent.
         playerController.connect()
         setContent {
             val sizeClass = calculateWindowSizeClass(this)
             val palette by themePrefs.palette.collectAsState(initial = ColaPalette.ColaRed)
-            ColaTheme(palette = palette) {
+            val appearance by themePrefs.appearanceMode.collectAsState(initial = AppearanceMode.System)
+            val isDark = when (appearance) {
+                AppearanceMode.System -> isSystemInDarkTheme()
+                AppearanceMode.Dark -> true
+                AppearanceMode.Light -> false
+            }
+
+            DisposableEffect(isDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+
+            ColaTheme(palette = palette, appearanceMode = appearance) {
                 ProvideAdaptiveLayout(widthSizeClass = sizeClass.widthSizeClass) {
                     Surface(
-                        modifier = Modifier,
+                        modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.background,
                         content = { ColaAppContent(openNowPlayingFlow) },
                     )

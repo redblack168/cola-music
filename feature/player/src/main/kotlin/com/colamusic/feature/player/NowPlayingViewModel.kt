@@ -97,6 +97,8 @@ class NowPlayingViewModel @Inject constructor(
     }
 
     fun coverUrl(): String? = song.value?.coverArt?.let { streamPolicy.coverArtUrl(it, 960) }
+    fun coverUrlFor(coverArt: String?, size: Int = 128): String? =
+        coverArt?.let { streamPolicy.coverArtUrl(it, size) }
 
     fun toggle() = controller.toggle()
     fun next() = controller.next()

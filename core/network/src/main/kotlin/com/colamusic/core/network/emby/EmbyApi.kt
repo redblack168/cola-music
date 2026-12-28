@@ -112,7 +112,7 @@ interface EmbyApi {
     suspend fun markPlayed(
         @Path("userId") userId: String,
         @Path("itemId") itemId: String,
-    ): EmbyItem
+    )
 
     /** Global search — limits scope to audio-related types. */
     @GET("Users/{userId}/Items")

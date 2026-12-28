@@ -13,6 +13,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
 /**
@@ -21,7 +22,7 @@ import javax.inject.Singleton
  */
 @Singleton
 class LrclibProvider @Inject constructor(
-    private val client: OkHttpClient,
+    @Named("plain") private val client: OkHttpClient,
     private val json: Json,
     private val normalizer: TextNormalizer,
 ) : LyricsProvider {
@@ -29,12 +30,13 @@ class LrclibProvider @Inject constructor(
     override val safeDefault: Boolean = true
 
     override suspend fun lookup(request: LyricsRequest): List<LyricsCandidate> {
-        if (request.title.isBlank() || request.artist.isNullOrBlank()) return emptyList()
+        val rawArtist = request.artist
+        if (request.title.isBlank() || rawArtist.isNullOrBlank()) return emptyList()
 
         // Strip parenthetical annotations (e.g. "胡广生（我欠你啥子嘛）" → "胡广生")
         // before querying. LRCLIB's match is strict on track_name.
         val title = normalizer.searchableTitle(request.title).ifBlank { request.title }
-        val artist = normalizer.searchableArtist(request.artist).ifBlank { request.artist!! }
+        val artist = normalizer.searchableArtist(rawArtist).ifBlank { rawArtist }
 
         // /api/get — exact track match by artist + title + album (optional) + duration
         val exactUrl = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
@@ -72,7 +74,7 @@ class LrclibProvider @Inject constructor(
 
     private fun fetch(url: String): String? {
         val req = Request.Builder().url(url)
-            .header("User-Agent", "cola-music/0.1.0 (https://github.com/redblack168/cola-music)")
+            .header("User-Agent", "cola-music/0.5.0 (https://github.com/redblack168/cola-music)")
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null

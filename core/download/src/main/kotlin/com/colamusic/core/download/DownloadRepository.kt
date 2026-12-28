@@ -6,9 +6,11 @@ import com.colamusic.core.database.entity.DownloadedSongEntity
 import com.colamusic.core.model.DownloadStatus
 import com.colamusic.core.model.DownloadedSong
 import com.colamusic.core.model.Song
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -26,19 +28,22 @@ class DownloadRepository @Inject constructor(
     val completed: Flow<List<DownloadedSong>> = dao.observeCompleted().map { it.map { e -> e.toDomain() } }
     val active: Flow<List<DownloadedSong>> = dao.observeActive().map { it.map { e -> e.toDomain() } }
 
-    suspend fun isDownloaded(songId: String): Boolean {
-        val row = dao.find(songId) ?: return false
-        if (row.status != DownloadStatus.Completed.name) return false
-        return storage.resolveOrNull(row.relativePath) != null
+    suspend fun isDownloaded(songId: String): Boolean = withContext(Dispatchers.IO) {
+        val row = dao.find(songId) ?: return@withContext false
+        if (row.status != DownloadStatus.Completed.name) return@withContext false
+        storage.resolveOrNull(row.relativePath) != null
     }
 
-    /** Suspend lookup — callers are expected to already be in a coroutine
-     *  (e.g. [PlayerController]'s main-immediate scope). Room will dispatch
-     *  the DAO call to its own query executor. */
-    suspend fun offlineFileFor(songId: String): java.io.File? {
-        val row = dao.find(songId) ?: return null
-        if (row.status != DownloadStatus.Completed.name) return null
-        return storage.resolveOrNull(row.relativePath)
+    /** Offline lookup off the main thread; touches updatedAtMs for true LRU eviction. */
+    suspend fun offlineFileFor(songId: String): java.io.File? = withContext(Dispatchers.IO) {
+        val row = dao.find(songId) ?: return@withContext null
+        if (row.status != DownloadStatus.Completed.name) return@withContext null
+        val file = storage.resolveOrNull(row.relativePath) ?: return@withContext null
+        val now = System.currentTimeMillis()
+        if (now - row.updatedAtMs > 60_000L) {
+            runCatching { dao.update(row.copy(updatedAtMs = now)) }
+        }
+        file
     }
 
     /** Inserts queued rows for any songs not already downloaded. */
@@ -72,6 +77,25 @@ class DownloadRepository @Inject constructor(
     }
 
     suspend fun enqueueSingle(song: Song) = enqueue(listOf(song))
+
+    /** Resets any rows left in Downloading after a process kill back to Queued. */
+    suspend fun resetStuckDownloads() {
+        val stuck = dao.activeRows().filter { it.status == DownloadStatus.Downloading.name }
+        val now = System.currentTimeMillis()
+        for (row in stuck) {
+            dao.update(row.copy(status = DownloadStatus.Queued.name, progressPct = 0, updatedAtMs = now))
+        }
+    }
+
+    suspend fun requeue(songId: String) {
+        val row = dao.find(songId) ?: return
+        dao.update(row.copy(
+            status = DownloadStatus.Queued.name,
+            progressPct = 0,
+            errorMessage = null,
+            updatedAtMs = System.currentTimeMillis(),
+        ))
+    }
 
     suspend fun nextQueued(limit: Int = 4): List<DownloadedSongEntity> =
         dao.activeRows().filter { it.status == DownloadStatus.Queued.name }.take(limit)
@@ -113,17 +137,17 @@ class DownloadRepository @Inject constructor(
         ))
     }
 
-    suspend fun remove(songId: String) {
-        val row = dao.find(songId) ?: return
+    suspend fun remove(songId: String) = withContext(Dispatchers.IO) {
+        val row = dao.find(songId) ?: return@withContext
         storage.deleteFile(row.relativePath)
         dao.delete(songId)
     }
 
-    /** Drops completed downloads until usage is ≤ cap. Called periodically. */
-    suspend fun enforceStorageCap(capBytes: Long? = null) {
+    /** Drops completed downloads until usage is <= cap. Called periodically. */
+    suspend fun enforceStorageCap(capBytes: Long? = null) = withContext(Dispatchers.IO) {
         val cap = capBytes ?: (prefs.storageCapBytes.firstOrNull() ?: DownloadPreferences.DEFAULT_CAP)
         var used = storage.usedBytes()
-        if (used <= cap) return
+        if (used <= cap) return@withContext
         Logx.i("download", "storage over cap (${used/1_000_000}MB > ${cap/1_000_000}MB), evicting LRU")
         var evicted = 0
         while (used > cap) {

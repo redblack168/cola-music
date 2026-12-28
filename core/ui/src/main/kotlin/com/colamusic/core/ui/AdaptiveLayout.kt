@@ -1,4 +1,4 @@
-package com.colamusic.ui
+package com.colamusic.core.ui
 
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
@@ -7,9 +7,9 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 
 /**
- * CompositionLocal that exposes the current window's width size class to any
- * Composable that wants to branch between phone / tablet / unfolded-fold layouts
- * without every screen needing an Activity reference.
+ * Shared CompositionLocal exposing the current window's width size class to
+ * every feature module so screens can adapt seamlessly for phones, foldables,
+ * and tablets.
  */
 val LocalWidthSizeClass = staticCompositionLocalOf { WindowWidthSizeClass.Compact }
 

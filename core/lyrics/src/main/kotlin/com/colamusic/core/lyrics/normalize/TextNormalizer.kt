@@ -73,7 +73,7 @@ class TextNormalizer @Inject constructor() {
         if (raw.isNullOrBlank()) return ""
         if (appContext != null) OpenCCConverter.ensureLoaded(appContext)
 
-        var s = raw
+        var s: String = raw
 
         // Stage 1: NFKC — collapses compatibility forms (full-width digits, ligatures).
         s = Normalizer.normalize(s, Normalizer.Form.NFKC)
@@ -84,7 +84,7 @@ class TextNormalizer @Inject constructor() {
         // Stage 3: T → S fold.
         s = OpenCCConverter.t2s(s)
 
-        // Stage 4: lowercase (ASCII only; CJK is unchanged).
+        // Stage 4: lowercase.
         s = s.lowercase()
 
         // Stage 5: bracket unification.
@@ -98,7 +98,7 @@ class TextNormalizer @Inject constructor() {
         // Use an alphanumeric token so stage 8 (punct strip) doesn't remove it.
         s = FEATURING_REGEX.matcher(s).replaceAll(" and ")
 
-        // Stage 8: punctuation cleanup — keep letters, digits, CJK, spaces only.
+        // Stage 8: punctuation cleanup — keep Unicode letters, digits, CJK, spaces only.
         s = PUNCT_REGEX.matcher(s).replaceAll(" ")
 
         // Stage 9: whitespace collapse.
@@ -145,14 +145,9 @@ class TextNormalizer @Inject constructor() {
             "(?i)\\s*(\\bfeat\\.?|\\bft\\.?|\\bwith\\b|&|和|与)\\s+"
         )
 
-        // Keep ASCII alphanum, CJK Unified (main + common extensions), and whitespace.
+        // Keep Unicode letters/numbers (accented Latin, Cyrillic, Greek, CJK, Kana, Hangul) and whitespace.
         val PUNCT_REGEX = java.util.regex.Pattern.compile(
-            "[^\\p{Alnum}\\s" +
-                "\\u4E00-\\u9FFF" +     // CJK Unified Ideographs
-                "\\u3400-\\u4DBF" +     // Ext A
-                "\\u3040-\\u30FF" +     // Hiragana, Katakana (for J-pop in CN libraries)
-                "\\uAC00-\\uD7AF" +     // Hangul (K-pop tolerance)
-                "]+"
+            "[^\\p{L}\\p{N}\\s]+"
         )
     }
 }

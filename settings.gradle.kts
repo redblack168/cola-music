@@ -32,6 +32,7 @@ include(":core:player")
 include(":core:lyrics")
 include(":core:download")
 include(":core:diagnostics")
+include(":core:ui")
 
 include(":feature:auth")
 include(":feature:home")

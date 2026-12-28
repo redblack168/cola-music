@@ -4,19 +4,19 @@ import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.palette.graphics.Palette
 import coil.compose.AsyncImagePainter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Pulls the Spotify-ish dominant color from the album art so the Now Playing
- * gradient, glow halo, and progress accents match the track — not just the
- * user's global theme. Falls back to the theme's primary when the cover isn't
- * loaded yet.
+ * Extracts dominant and vibrant colors from album artwork off the main thread
+ * so Now Playing gradients, halos, and accents adapt smoothly to each track.
  */
 @Composable
 fun rememberAmbientColors(key: Any?): MutableState<AmbientColors> =
@@ -27,28 +27,60 @@ data class AmbientColors(
     val vibrant: Color,
 ) {
     companion object {
-        // Sensible placeholders before Palette has run. Using ?? so the caller
-        // can decide when to fall back to MaterialTheme.colorScheme.primary.
         val Default = AmbientColors(Color.Unspecified, Color.Unspecified)
     }
 }
 
 /**
- * Feed this into AsyncImage's onState callback. On Success, it scales the
- * bitmap down and runs Palette on the pool thread.
+ * Safely scales and runs Palette extraction on [Dispatchers.Default].
+ * Copies hardware bitmaps to software if needed so Palette never crashes.
  */
-fun extractAmbientColors(state: AsyncImagePainter.State, out: MutableState<AmbientColors>) {
+fun extractAmbientColorsAsync(
+    scope: CoroutineScope,
+    state: AsyncImagePainter.State,
+    out: MutableState<AmbientColors>,
+) {
     if (state !is AsyncImagePainter.State.Success) return
-    val drawable = state.result.drawable
-    val bitmap: Bitmap = (drawable as? BitmapDrawable)?.bitmap ?: return
-    val scaled = if (bitmap.width > 160 || bitmap.height > 160) {
-        Bitmap.createScaledBitmap(bitmap, 160, 160, false)
-    } else bitmap
-    Palette.from(scaled).generate { palette ->
-        val dom = palette?.getDarkVibrantColor(palette.getDarkMutedColor(0x1A0D12))
-        val vib = palette?.getVibrantColor(palette.getLightVibrantColor(0xE23744))
-        if (dom != null && vib != null) {
-            out.value = AmbientColors(dominant = Color(dom), vibrant = Color(vib))
+    val rawBitmap: Bitmap = (state.result.drawable as? BitmapDrawable)?.bitmap ?: return
+    scope.launch(Dispatchers.Default) {
+        val extracted = runCatching {
+            val software = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                rawBitmap.config == Bitmap.Config.HARDWARE
+            ) {
+                rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                rawBitmap
+            }
+            val scaled = if (software.width > 144 || software.height > 144) {
+                Bitmap.createScaledBitmap(software, 144, 144, false).also {
+                    if (software !== rawBitmap) software.recycle()
+                }
+            } else {
+                software
+            }
+            try {
+                val palette = Palette.from(scaled).clearFilters().generate()
+                val domInt = palette.getDarkVibrantColor(
+                    palette.getDarkMutedColor(
+                        palette.getDominantColor(0)
+                    )
+                )
+                val vibInt = palette.getVibrantColor(
+                    palette.getLightVibrantColor(
+                        palette.getMutedColor(0)
+                    )
+                )
+                AmbientColors(
+                    dominant = if (domInt != 0) Color(domInt) else Color.Unspecified,
+                    vibrant = if (vibInt != 0) Color(vibInt) else Color.Unspecified,
+                )
+            } finally {
+                if (scaled !== rawBitmap && !scaled.isRecycled) scaled.recycle()
+            }
+        }.getOrNull() ?: return@launch
+
+        withContext(Dispatchers.Main) {
+            out.value = extracted
         }
     }
 }

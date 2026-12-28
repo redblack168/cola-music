@@ -33,7 +33,7 @@ class DownloadScheduler @Inject constructor(
         val req = OneTimeWorkRequest.Builder(workerClass)
             .setConstraints(Constraints.Builder().setRequiredNetworkType(netType).build())
             .build()
-        wm.enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
+        wm.enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.KEEP, req)
     }
 
     companion object {

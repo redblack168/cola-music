@@ -2,6 +2,7 @@ package com.colamusic.core.player
 
 import android.content.ComponentName
 import android.content.Context
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -17,12 +18,16 @@ import com.colamusic.core.model.QualityPolicy
 import com.colamusic.core.model.Song
 import com.colamusic.core.model.StreamInfo
 import com.colamusic.core.model.StreamKind
-import com.google.common.util.concurrent.MoreExecutors
+import com.google.common.util.concurrent.ListenableFuture
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +36,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -89,12 +95,19 @@ class PlayerController @Inject constructor(
     val sleepDeadline: StateFlow<Long?> = _sleepDeadline.asStateFlow()
     private var sleepJob: Job? = null
 
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var playJob: Job? = null
+    private var sleepEndListener: Player.Listener? = null
+    private var lastQueueIds: List<String> = emptyList()
+
     fun connect() {
-        if (controllerFlow.value != null) return
+        if (controllerFlow.value != null || controllerFuture != null) return
         try {
             val token = SessionToken(context, ComponentName(context, MusicService::class.java))
             val future = MediaController.Builder(context, token).buildAsync()
+            controllerFuture = future
             future.addListener({
+                controllerFuture = null
                 runCatching {
                     val c = future.get()
                     c.addListener(playerListener)
@@ -106,8 +119,9 @@ class PlayerController @Inject constructor(
                     Logx.e("player", "Failed to connect to MusicService", it)
                     _error.value = it.message
                 }
-            }, MoreExecutors.directExecutor())
+            }, ContextCompat.getMainExecutor(context))
         } catch (t: Throwable) {
+            controllerFuture = null
             Logx.e("player", "connect() threw", t)
             _error.value = t.message
         }
@@ -116,6 +130,11 @@ class PlayerController @Inject constructor(
     fun release() {
         positionTicker?.cancel()
         positionTicker = null
+        playJob?.cancel()
+        playJob = null
+        clearSleepTimerInternal()
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
         controllerFlow.value?.removeListener(playerListener)
         controllerFlow.value?.release()
         controllerFlow.value = null
@@ -168,34 +187,41 @@ class PlayerController @Inject constructor(
         }
     }
 
-    fun play(song: Song) = scope.launch {
-        prefetchMetadata(song)
-        logRecent(song)
-        try {
-            val policy = preferences.policy.first()
-            val allow = preferences.allowMobileOriginal.first()
-            val info = resolveStream(song, policy, allow)
-            if (info.url.isBlank()) {
-                Logx.w("player", "play() skipped: empty stream url for ${song.id}")
-                _error.value = "未登录或流地址为空"
-                return@launch
+    fun play(song: Song): Job {
+        playJob?.cancel()
+        val job = scope.launch {
+            prefetchMetadata(song)
+            logRecent(song)
+            try {
+                val policy = preferences.policy.first()
+                val allow = preferences.allowMobileOriginal.first()
+                val info = resolveStream(song, policy, allow)
+                if (info.url.isBlank()) {
+                    Logx.w("player", "play() skipped: empty stream url for ${song.id}")
+                    _error.value = "未登录或流地址为空"
+                    return@launch
+                }
+                val c = awaitController() ?: run {
+                    Logx.e("player", "play() timed out waiting for MediaController")
+                    _error.value = "播放服务未就绪"
+                    return@launch
+                }
+                c.setMediaItem(song.toMediaItem(info))
+                c.prepare()
+                c.playWhenReady = true
+                _currentSong.value = song
+                _streamKind.value = info.kind
+                _error.value = null
+                Logx.i("player", "play(${song.id}) kind=${info.kind} url=${info.url.take(80)}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Logx.e("player", "play(${song.id}) failed", t)
+                _error.value = t.message
             }
-            val c = awaitController() ?: run {
-                Logx.e("player", "play() timed out waiting for MediaController")
-                _error.value = "播放服务未就绪"
-                return@launch
-            }
-            c.setMediaItem(song.toMediaItem(info))
-            c.prepare()
-            c.playWhenReady = true
-            _currentSong.value = song
-            _streamKind.value = info.kind
-            _error.value = null
-            Logx.i("player", "play(${song.id}) kind=${info.kind} url=${info.url.take(80)}")
-        } catch (t: Throwable) {
-            Logx.e("player", "play(${song.id}) failed", t)
-            _error.value = t.message
         }
+        playJob = job
+        return job
     }
 
     /** Shuffles [songs] and plays the queue from index 0. */
@@ -204,35 +230,52 @@ class PlayerController @Inject constructor(
         playQueue(songs.shuffled(), startIndex = 0)
     }
 
-    fun playQueue(songs: List<Song>, startIndex: Int = 0) = scope.launch {
-        if (songs.isEmpty()) return@launch
-        songs.getOrNull(startIndex)?.let {
-            prefetchMetadata(it)
-            logRecent(it)
-        }
-        try {
-            val policy = preferences.policy.first()
-            val allow = preferences.allowMobileOriginal.first()
-            val items = songs.map { song ->
-                song.toMediaItem(resolveStream(song, policy, allow))
+    fun playQueue(songs: List<Song>, startIndex: Int = 0): Job {
+        if (songs.isEmpty()) return scope.launch {}
+        playJob?.cancel()
+        val safeStart = startIndex.coerceIn(0, songs.lastIndex)
+        val job = scope.launch {
+            val startSong = songs[safeStart]
+            prefetchMetadata(startSong)
+            logRecent(startSong)
+            try {
+                val policy = preferences.policy.first()
+                val allow = preferences.allowMobileOriginal.first()
+                val resolved: List<Pair<Song, StreamInfo>> = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        songs.map { song ->
+                            async { song to resolveStream(song, policy, allow) }
+                        }.awaitAll()
+                    }
+                }
+                val startInfo = resolved[safeStart].second
+                if (startInfo.url.isBlank()) {
+                    Logx.w("player", "playQueue() skipped: empty stream url for ${startSong.id}")
+                    _error.value = "未登录或流地址为空"
+                    return@launch
+                }
+                val items = resolved.map { (song, info) -> song.toMediaItem(info) }
+                val c = awaitController() ?: run {
+                    Logx.e("player", "playQueue() timed out waiting for MediaController")
+                    _error.value = "播放服务未就绪"
+                    return@launch
+                }
+                c.setMediaItems(items, safeStart, 0L)
+                c.prepare()
+                c.playWhenReady = true
+                _currentSong.value = startSong
+                _streamKind.value = startInfo.kind
+                _error.value = null
+                Logx.i("player", "playQueue() size=${items.size} start=$safeStart")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Logx.e("player", "playQueue() failed", t)
+                _error.value = t.message
             }
-            val c = awaitController() ?: run {
-                Logx.e("player", "playQueue() timed out waiting for MediaController")
-                _error.value = "播放服务未就绪"
-                return@launch
-            }
-            c.setMediaItems(items, startIndex, 0L)
-            c.prepare()
-            c.playWhenReady = true
-            val startSong = songs.getOrNull(startIndex) ?: songs.first()
-            _currentSong.value = startSong
-            _streamKind.value = resolveStream(startSong, policy, allow).kind
-            _error.value = null
-            Logx.i("player", "playQueue() size=${items.size} start=$startIndex")
-        } catch (t: Throwable) {
-            Logx.e("player", "playQueue() failed", t)
-            _error.value = t.message
         }
+        playJob = job
+        return job
     }
 
     fun toggle() {
@@ -285,12 +328,19 @@ class PlayerController @Inject constructor(
         c.playWhenReady = true
     }
 
-    /** Schedule a pause after [minutes] minutes (or the current song ends if
-     *  [untilEndOfSong]). Pass 0 / null to cancel. */
-    fun setSleepTimer(minutes: Int?) {
+    private fun clearSleepTimerInternal() {
         sleepJob?.cancel()
         sleepJob = null
+        sleepEndListener?.let { listener ->
+            controllerFlow.value?.removeListener(listener)
+        }
+        sleepEndListener = null
         _sleepDeadline.value = null
+    }
+
+    /** Schedule a pause after [minutes] minutes. Pass 0 / null to cancel. */
+    fun setSleepTimer(minutes: Int?) {
+        clearSleepTimerInternal()
         if (minutes == null || minutes <= 0) return
         val deadline = System.currentTimeMillis() + minutes * 60_000L
         _sleepDeadline.value = deadline
@@ -303,20 +353,24 @@ class PlayerController @Inject constructor(
     }
 
     fun sleepAtEndOfSong() {
-        sleepJob?.cancel()
+        clearSleepTimerInternal()
         // We flag via deadline=-1 so the UI knows "end of song" is armed.
         _sleepDeadline.value = -1L
         sleepJob = scope.launch {
-            // Wait for next media-item transition (or end), then pause.
-            val c = awaitController() ?: return@launch
+            val c = awaitController() ?: run {
+                _sleepDeadline.value = null
+                return@launch
+            }
             val listener = object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     c.pause()
                     c.removeListener(this)
+                    if (sleepEndListener === this) sleepEndListener = null
                     _sleepDeadline.value = null
                     sleepJob = null
                 }
             }
+            sleepEndListener = listener
             c.addListener(listener)
         }
     }
@@ -417,8 +471,16 @@ class PlayerController @Inject constructor(
     }
 
     private fun rebuildQueue(c: MediaController) {
-        val out = ArrayList<Song>(c.mediaItemCount)
-        for (i in 0 until c.mediaItemCount) {
+        val count = c.mediaItemCount
+        val ids = ArrayList<String>(count)
+        for (i in 0 until count) {
+            ids += c.getMediaItemAt(i).mediaId
+        }
+        // Skip full list rebuild when only metadata (e.g. live lyric line) changed.
+        if (ids == lastQueueIds && _queue.value.size == count) return
+        lastQueueIds = ids
+        val out = ArrayList<Song>(count)
+        for (i in 0 until count) {
             c.getMediaItemAt(i).toSongOrNull()?.let { out += it }
         }
         _queue.value = out
@@ -431,17 +493,10 @@ class PlayerController @Inject constructor(
         _shuffle.value = c.shuffleModeEnabled
         _repeat.value = c.repeatMode
         rebuildQueue(c)
-        // Mirror the currently-loaded MediaItem into _currentSong. Without
-        // this, after a process death + relaunch the controller reconnects to
-        // the running MediaLibraryService but our currentSong stays null —
-        // NowPlayingViewModel never sees a transition, lyrics never re-fetch
-        // from cache, and the lyrics panel sits forever on "searching".
         val mi = runCatching { c.currentMediaItem }.getOrNull()
         val song = mi?.toSongOrNull()
         if (song != null && _currentSong.value?.id != song.id) {
             _currentSong.value = song
-            // Cheap: lyrics are already cached on disk for played-recently
-            // songs, so loadFor returns instantly without hitting the network.
             prefetchMetadata(song)
         }
     }
@@ -470,14 +525,7 @@ class PlayerController @Inject constructor(
                         putString(META_ALBUM_ID, albumId)
                         putString(META_ARTIST_ID, artistId)
                         putBoolean(META_STARRED, starred)
-                        // Canonical artist string. We stash it here because
-                        // MusicService temporarily shadows mediaMetadata.artist
-                        // with the live lyric line (so the dynamic island /
-                        // lockscreen renders it). Without this extra, the
-                        // round-trip via toSongOrNull would corrupt the
-                        // current Song's artist field — and downstream that
-                        // poisons the recently-played log, the album/artist
-                        // navigation, and lyric rematch queries.
+                        putString(META_PATH, path)
                         putString(META_REAL_ARTIST, artist)
                     })
                     .build()
@@ -491,8 +539,6 @@ class PlayerController @Inject constructor(
             title = mediaMetadata.title?.toString() ?: "",
             album = mediaMetadata.albumTitle?.toString(),
             albumId = e.getString(META_ALBUM_ID),
-            // Prefer the extras-cached real artist; the visible artist field
-            // may have been shadowed with a live lyric line by MusicService.
             artist = e.getString(META_REAL_ARTIST) ?: mediaMetadata.artist?.toString(),
             artistId = e.getString(META_ARTIST_ID),
             track = mediaMetadata.trackNumber,
@@ -504,6 +550,7 @@ class PlayerController @Inject constructor(
             suffix = e.getString(META_SUFFIX),
             coverArt = e.getString(META_COVER_ART),
             starred = e.getBoolean(META_STARRED, false),
+            path = e.getString(META_PATH),
         )
     }
 
@@ -518,6 +565,7 @@ class PlayerController @Inject constructor(
         private const val META_ALBUM_ID = "cola.albumId"
         private const val META_ARTIST_ID = "cola.artistId"
         private const val META_STARRED = "cola.starred"
+        private const val META_PATH = "cola.path"
         const val META_REAL_ARTIST = "cola.realArtist"
     }
 }

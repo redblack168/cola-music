@@ -52,13 +52,16 @@ class DispatchingMusicServerRepository @Inject constructor(
      * already points at the right backend.
      */
     override suspend fun login(config: SubsonicConfig): Outcome<SessionProbe> {
-        // Wipe any prior session from a different backend before logging
-        // into this one, so only one backend's creds exist at a time.
         val type = activePrefs.valueNow()
-        listOf(subsonic, plex, emby).forEach { repo ->
-            if (repo != pickRepo(type)) repo.logout()
+        val target = pickRepo(type)
+        val result = target.login(config)
+        if (result is Outcome.Success) {
+            // Wipe any prior session from a different backend only after the new login succeeds.
+            listOf(subsonic, plex, emby).forEach { repo ->
+                if (repo != target) repo.logout()
+            }
         }
-        return pickRepo(type).login(config)
+        return result
     }
 
     override fun logout() {

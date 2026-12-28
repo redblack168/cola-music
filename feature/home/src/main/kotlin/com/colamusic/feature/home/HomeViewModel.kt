@@ -12,13 +12,14 @@ import com.colamusic.core.network.MusicServerRepository
 import com.colamusic.core.network.ServerType
 import com.colamusic.core.player.PlayerController
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -53,8 +54,6 @@ class HomeViewModel @Inject constructor(
     }
 
     init {
-        // Re-fetch whenever the active backend changes (logout → login to a
-        // different server would otherwise leave stale content on Home).
         activeServer.active
             .onEach { t ->
                 _state.update { it.copy(serverType = t) }
@@ -66,29 +65,35 @@ class HomeViewModel @Inject constructor(
     fun refresh() {
         _state.update { it.copy(loading = true, error = null) }
         viewModelScope.launch {
-            // Fetch in parallel — saves a network round-trip on cold start.
-            val frequent = repo.frequent(30)
-            val recent = repo.recent(20)
-            val starred = repo.starred()
-            val newest = repo.newest(30)
-            _state.update {
-                it.copy(
-                    loading = false,
-                    mostPlayed = (frequent as? Outcome.Success)?.value.orEmpty(),
-                    recent = (recent as? Outcome.Success)?.value.orEmpty(),
-                    favorites = (starred as? Outcome.Success)?.value?.albums.orEmpty(),
-                    newest = (newest as? Outcome.Success)?.value.orEmpty(),
-                    error = listOfNotNull(
-                        (frequent as? Outcome.Failure)?.message,
-                        (recent as? Outcome.Failure)?.message,
-                        (newest as? Outcome.Failure)?.message,
-                    ).firstOrNull(),
-                )
+            coroutineScope {
+                val frequentD = async { repo.frequent(30) }
+                val recentD = async { repo.recent(20) }
+                val starredD = async { repo.starred() }
+                val newestD = async { repo.newest(30) }
+
+                val frequent = frequentD.await()
+                val recent = recentD.await()
+                val starred = starredD.await()
+                val newest = newestD.await()
+
+                _state.update {
+                    it.copy(
+                        loading = false,
+                        mostPlayed = (frequent as? Outcome.Success)?.value.orEmpty(),
+                        recent = (recent as? Outcome.Success)?.value.orEmpty(),
+                        favorites = (starred as? Outcome.Success)?.value?.albums.orEmpty(),
+                        newest = (newest as? Outcome.Success)?.value.orEmpty(),
+                        error = listOfNotNull(
+                            (frequent as? Outcome.Failure)?.message,
+                            (recent as? Outcome.Failure)?.message,
+                            (newest as? Outcome.Failure)?.message,
+                        ).firstOrNull(),
+                    )
+                }
             }
         }
     }
 
-    /** Pulls ~200 random songs from the server and plays them as a shuffled queue. */
     fun shuffleAll(onStarted: () -> Unit = {}) {
         _state.update { it.copy(shuffling = true) }
         viewModelScope.launch {

@@ -11,7 +11,8 @@ package com.colamusic.core.database.search
  *     stripped.
  */
 object FtsQuery {
-    private val STRIPPED = Regex("""["'()\-\*:]""")
+    private val STRIPPED = Regex("""["'()\-\*:\^+\[\]{}?~!]""")
+    private val FTS_OPERATORS = setOf("AND", "OR", "NOT", "NEAR")
 
     fun build(normalized: String): String {
         if (normalized.isBlank()) return ""
@@ -20,7 +21,11 @@ object FtsQuery {
             .asSequence()
             .map { it.replace(STRIPPED, "") }
             .filter { it.isNotBlank() }
-            .map { "$it*" }
+            .map { tok ->
+                // FTS4 treats uppercase AND/OR/NOT/NEAR as query operators; lowercasing avoids malformed MATCH syntax.
+                val safe = if (tok in FTS_OPERATORS || tok.startsWith("NEAR/")) tok.lowercase() else tok
+                "$safe*"
+            }
             .joinToString(" ")
     }
 }

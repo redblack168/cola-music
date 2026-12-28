@@ -60,23 +60,48 @@ class StreamPolicy @Inject constructor(
             }
         }
 
-        val url = when (activeServer.valueNow()) {
+        val server = activeServer.valueNow()
+        val effectiveFormatRaw = if (server == ServerType.Subsonic) formatRaw else true
+        val effectiveMaxBitRate = if (server == ServerType.Subsonic) maxBitRate else null
+        val effectiveKind = if (effectiveFormatRaw) StreamKind.Original else StreamKind.Transcoded
+
+        val url = when (server) {
             ServerType.Plex -> plexStreamUrl(song) ?: ""
             ServerType.Emby, ServerType.Jellyfin -> embyStreamUrl(song) ?: ""
             ServerType.Subsonic -> {
                 val cfg = sessionStore.current.value
                     ?: return StreamInfo("", StreamKind.Unknown, null, null, null)
-                SubsonicUrls.streamUrl(cfg, song.id, formatRaw = formatRaw, maxBitRate = maxBitRate)
+                SubsonicUrls.streamUrl(cfg, song.id, formatRaw = effectiveFormatRaw, maxBitRate = effectiveMaxBitRate)
             }
         }
 
         return StreamInfo(
             url = url,
-            kind = kind,
-            requestedFormat = if (formatRaw) "raw" else "mp3",
-            maxBitRate = maxBitRate,
+            kind = effectiveKind,
+            requestedFormat = if (effectiveFormatRaw) "raw" else "mp3",
+            maxBitRate = effectiveMaxBitRate,
             contentType = song.contentType,
         )
+    }
+
+    /** Resolves an authenticated direct download URL for the currently active backend. */
+    fun downloadUrl(songId: String, path: String? = null): String? {
+        return when (activeServer.valueNow()) {
+            ServerType.Subsonic -> {
+                val cfg = sessionStore.current.value ?: return null
+                SubsonicUrls.downloadUrl(cfg, songId)
+            }
+            ServerType.Emby, ServerType.Jellyfin -> {
+                val cfg = embySession.current.value ?: return null
+                val base = cfg.baseUrl.trimEnd('/')
+                "$base/Audio/$songId/stream?static=true&DeviceId=${cfg.deviceId}&api_key=${cfg.accessToken}"
+            }
+            ServerType.Plex -> {
+                val plex = plexSession.current.value ?: return null
+                val p = path?.takeIf { it.isNotBlank() } ?: return null
+                "${plex.baseUrl.trimEnd('/')}$p?X-Plex-Token=${plex.token}"
+            }
+        }
     }
 
     fun coverArtUrl(coverArtId: String?, size: Int = 640): String? {
@@ -106,9 +131,6 @@ class StreamPolicy @Inject constructor(
     private fun embyStreamUrl(song: Song): String? {
         val cfg = embySession.current.value ?: return null
         val base = cfg.baseUrl.trimEnd('/')
-        // `static=true` tells Emby to serve the original bytes rather than
-        // transcoding. FLAC/ALAC/whatever streams directly. Token is passed
-        // as `api_key` query so Media3 doesn't need to add headers.
         return "$base/Audio/${song.id}/stream" +
             "?static=true" +
             "&DeviceId=${cfg.deviceId}" +
@@ -126,10 +148,8 @@ class StreamPolicy @Inject constructor(
     private fun plexCoverUrl(thumbPath: String, size: Int): String? {
         val plex = plexSession.current.value ?: return null
         val base = plex.baseUrl.trimEnd('/')
-        // Use Plex's photo transcoder so we can downscale. It needs the
-        // original thumb URL encoded as `url=...`.
         val inner = if (thumbPath.startsWith("http")) thumbPath else "$base$thumbPath"
-        val encoded = java.net.URLEncoder.encode(inner, Charsets.UTF_8)
+        val encoded = java.net.URLEncoder.encode(inner, "UTF-8")
         return "$base/photo/:/transcode?width=$size&height=$size&url=$encoded&X-Plex-Token=${plex.token}"
     }
 

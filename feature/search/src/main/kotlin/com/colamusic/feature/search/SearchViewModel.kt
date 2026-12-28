@@ -9,9 +9,11 @@ import com.colamusic.core.database.search.FtsQuery
 import com.colamusic.core.lyrics.normalize.TextNormalizer
 import com.colamusic.core.model.Album
 import com.colamusic.core.model.SearchResult
+import com.colamusic.core.model.Song
 import com.colamusic.core.network.MusicServerRepository
+import com.colamusic.core.player.PlayerController
+import com.colamusic.core.player.StreamPolicy
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -25,34 +27,43 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-@OptIn(FlowPreview::class)
 @HiltViewModel
 class SearchViewModel @Inject constructor(
     private val repo: MusicServerRepository,
     private val normalizer: TextNormalizer,
     private val ftsDao: AlbumSearchDao,
     private val history: SearchHistoryStore,
+    private val controller: PlayerController,
+    private val streamPolicy: StreamPolicy,
 ) : ViewModel() {
     private val _state = MutableStateFlow(SearchState())
     val state: StateFlow<SearchState> = _state.asStateFlow()
 
-    /** Last 10 queries the user has successfully searched — shown when the
-     *  query field is empty so they can tap to re-run a previous search. */
     val recentQueries: StateFlow<List<String>> = history.recent
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val currentSong: StateFlow<Song?> = controller.currentSong
 
     private var searchJob: Job? = null
+
+    fun coverUrl(coverArt: String?): String? = streamPolicy.coverArtUrl(coverArt, 160)
+
+    fun playSong(index: Int) {
+        val songs = _state.value.result.songs
+        if (songs.isEmpty()) return
+        controller.playQueue(songs, index.coerceIn(0, songs.lastIndex))
+    }
 
     fun updateQuery(raw: String) {
         _state.update { it.copy(query = raw) }
         if (raw.isBlank()) {
-            _state.update { it.copy(result = SearchResult.Empty, busy = false) }
+            _state.update { it.copy(result = SearchResult.Empty, busy = false, searched = false) }
             searchJob?.cancel()
             return
         }
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            delay(250) // debounce
+            delay(250)
             _state.update { it.copy(busy = true) }
             val normalized = normalizer.normalize(raw)
             val match = FtsQuery.build(normalized)
@@ -74,11 +85,8 @@ class SearchViewModel @Inject constructor(
                 val locals: List<Album> = localAlbumsD.await().map { it.toDomain() }
                 mergeResults(a, b, locals)
             }
-            _state.update { it.copy(busy = false, result = merged) }
+            _state.update { it.copy(busy = false, searched = true, result = merged) }
 
-            // Record to history on non-empty match — a query that returns
-            // zero of everything is usually a typo and cluttering history
-            // with those would just be noise.
             val hasResults = merged.artists.isNotEmpty() ||
                 merged.albums.isNotEmpty() ||
                 merged.songs.isNotEmpty()
@@ -87,7 +95,6 @@ class SearchViewModel @Inject constructor(
     }
 
     fun runRecent(query: String) = updateQuery(query)
-
     fun clearRecent() = viewModelScope.launch { history.clear() }
     fun removeRecent(query: String) = viewModelScope.launch { history.remove(query) }
 
@@ -110,6 +117,7 @@ class SearchViewModel @Inject constructor(
 data class SearchState(
     val query: String = "",
     val busy: Boolean = false,
+    val searched: Boolean = false,
     val result: SearchResult = SearchResult.Empty,
 )
 

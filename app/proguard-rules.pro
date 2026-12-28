@@ -1,6 +1,12 @@
-# Keep Subsonic API model classes (kotlinx.serialization)
+# Keep API & lyrics serialization model classes (kotlinx.serialization)
 -keep class com.colamusic.core.network.dto.** { *; }
+-keep class com.colamusic.core.network.emby.** { *; }
+-keep class com.colamusic.core.network.plex.** { *; }
+-keep class com.colamusic.core.lyrics.provider.** { *; }
 -keep class com.colamusic.core.model.** { *; }
+
+# Keep WorkManager workers (DownloadSongWorker is resolved reflectively by DownloadScheduler)
+-keep class com.colamusic.sync.** { *; }
 
 # kotlinx.serialization
 -keepattributes *Annotation*, InnerClasses

@@ -16,13 +16,16 @@ interface AlbumSearchDao {
      * pre-normalized query. Returns up to 50 album ids by default.
      */
     @Query("""
-        SELECT c.* FROM cached_albums c
+        SELECT DISTINCT c.* FROM cached_albums c
         INNER JOIN album_search s ON s.albumId = c.id
         WHERE album_search MATCH :match
         ORDER BY c.updatedAtMs DESC
         LIMIT :limit
     """)
     suspend fun searchMatch(match: String, limit: Int = 50): List<com.colamusic.core.database.entity.CachedAlbumEntity>
+
+    @Query("DELETE FROM album_search WHERE albumId IN (:albumIds)")
+    suspend fun deleteByAlbumIds(albumIds: List<String>)
 
     @Query("DELETE FROM album_search") suspend fun clear()
 }

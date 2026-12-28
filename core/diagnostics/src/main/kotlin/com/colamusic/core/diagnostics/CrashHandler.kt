@@ -8,6 +8,7 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * Uncaught-exception handler that persists every crash to
@@ -24,13 +25,17 @@ class CrashHandler(
     private val fallback: Thread.UncaughtExceptionHandler?,
     private val versionName: String,
     private val versionCode: Int,
+    private val eventLog: EventLog? = null,
 ) : Thread.UncaughtExceptionHandler {
 
     private val appContext = context.applicationContext
     private val dir: File = File(appContext.filesDir, "crashes").apply { mkdirs() }
 
     override fun uncaughtException(t: Thread, e: Throwable) {
-        runCatching { writeCrashFile(t, e) }
+        runCatching {
+            writeCrashFile(t, e)
+            pruneOldCrashes()
+        }
         fallback?.uncaughtException(t, e)
     }
 
@@ -38,7 +43,7 @@ class CrashHandler(
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(Date())
         val file = File(dir, "crash_$stamp.txt")
         file.bufferedWriter().use { w ->
-            w.write("Cola Music ${versionName} (${versionCode})\n")
+            w.write("Cola Music $versionName ($versionCode)\n")
             w.write("Time: ${Date()}\n")
             w.write("Thread: ${thread.name}\n")
             w.write("Device: ${Build.MANUFACTURER} ${Build.MODEL}\n")
@@ -46,25 +51,24 @@ class CrashHandler(
             w.write("\n======== stack trace ========\n")
             val sw = StringWriter(); e.printStackTrace(PrintWriter(sw))
             w.write(sw.toString())
-            w.write("\n======== event log (ring buffer) ========\n")
-            // Best-effort: dump our own log tags via logcat pipe.
-            runCatching {
-                val proc = ProcessBuilder("logcat", "-d", "-t", "400", "cola:V", "AndroidRuntime:E", "*:S")
-                    .redirectErrorStream(true)
-                    .start()
-                proc.inputStream.bufferedReader().use { r ->
-                    val buf = CharArray(8 * 1024)
-                    while (true) {
-                        val n = r.read(buf); if (n <= 0) break
-                        w.write(buf, 0, n)
-                    }
+            val events = eventLog?.events?.value.orEmpty()
+            if (events.isNotEmpty()) {
+                w.write("\n======== event log (${events.size} entries) ========\n")
+                for (ev in events.take(100)) {
+                    w.write("[${ev.level}/${ev.tag}] ${ev.message}\n")
                 }
-                proc.waitFor()
             }
         }
     }
 
+    private fun pruneOldCrashes() {
+        val files = dir.listFiles()?.sortedByDescending { it.lastModified() }.orEmpty()
+        files.drop(MAX_CRASH_FILES).forEach { runCatching { it.delete() } }
+    }
+
     companion object {
+        private const val MAX_CRASH_FILES = 10
+
         fun listCrashes(context: Context): List<File> =
             File(context.filesDir, "crashes").listFiles()
                 ?.sortedByDescending { it.lastModified() }
@@ -78,7 +82,8 @@ class CrashHandler(
                 .redirectErrorStream(true)
                 .start()
             val out = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
+            proc.waitFor(2, TimeUnit.SECONDS)
+            proc.destroy()
             out
         }.getOrElse { "logcat unavailable: ${it.message}" }
     }

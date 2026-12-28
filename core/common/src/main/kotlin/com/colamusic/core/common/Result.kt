@@ -1,5 +1,7 @@
 package com.colamusic.core.common
 
+import kotlinx.coroutines.CancellationException
+
 sealed class Outcome<out T> {
     data class Success<T>(val value: T) : Outcome<T>()
     data class Failure(val error: Throwable, val message: String? = null) : Outcome<Nothing>()
@@ -14,6 +16,8 @@ sealed class Outcome<out T> {
 
 inline fun <T> outcome(block: () -> T): Outcome<T> = try {
     Outcome.Success(block())
-} catch (e: Throwable) {
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
     Outcome.Failure(e, e.message)
 }

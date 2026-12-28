@@ -88,6 +88,6 @@ class NavidromeLyricsProvider @Inject constructor(
     private fun fmt(ms: Long): String {
         val m = ms / 60_000
         val s = (ms % 60_000) / 1_000.0
-        return "%02d:%05.2f".format(m, s)
+        return String.format(java.util.Locale.ROOT, "%02d:%05.2f", m, s)
     }
 }

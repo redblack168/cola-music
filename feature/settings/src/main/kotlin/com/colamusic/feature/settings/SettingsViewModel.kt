@@ -4,14 +4,19 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.colamusic.core.lyrics.LyricsPreferences
 import com.colamusic.core.model.QualityPolicy
-import com.colamusic.core.network.SessionStore
+import com.colamusic.core.network.ActiveServerPreferences
 import com.colamusic.core.network.MusicServerRepository
+import com.colamusic.core.network.ServerType
+import com.colamusic.core.network.SessionStore
+import com.colamusic.core.network.emby.EmbySessionStore
+import com.colamusic.core.network.plex.PlexSessionStore
 import com.colamusic.core.player.LyricNotificationPreferences
 import com.colamusic.core.player.PlayerPreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -20,7 +25,10 @@ import javax.inject.Inject
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
-    private val sessionStore: SessionStore,
+    sessionStore: SessionStore,
+    embySessionStore: EmbySessionStore,
+    plexSessionStore: PlexSessionStore,
+    activeServer: ActiveServerPreferences,
     private val repo: MusicServerRepository,
     private val prefs: PlayerPreferences,
     private val lyricsPrefs: LyricsPreferences,
@@ -39,8 +47,27 @@ class SettingsViewModel @Inject constructor(
         lyricsPrefs.neteaseEnabled.onEach { v -> _state.update { it.copy(lyricsNetease = v) } }.launchIn(viewModelScope)
         lyricsPrefs.qqEnabled.onEach { v -> _state.update { it.copy(lyricsQQ = v) } }.launchIn(viewModelScope)
         lyricNotifPrefs.enabled.onEach { v -> _state.update { it.copy(lyricsInNotification = v) } }.launchIn(viewModelScope)
-        sessionStore.current.onEach { c ->
-            _state.update { it.copy(serverUrl = c?.baseUrl, username = c?.username) }
+
+        combine(
+            activeServer.active,
+            sessionStore.current,
+            embySessionStore.current,
+            plexSessionStore.current,
+        ) { type, sub, emby, plex ->
+            val (url, user) = when (type) {
+                ServerType.Subsonic -> sub?.baseUrl to sub?.username
+                ServerType.Emby, ServerType.Jellyfin -> emby?.baseUrl to emby?.username
+                ServerType.Plex -> plex?.baseUrl to plex?.username
+            }
+            Triple(type, url, user)
+        }.onEach { (type, url, user) ->
+            _state.update {
+                it.copy(
+                    serverType = type,
+                    serverUrl = url,
+                    username = user,
+                )
+            }
         }.launchIn(viewModelScope)
     }
 
@@ -61,6 +88,7 @@ class SettingsViewModel @Inject constructor(
 }
 
 data class SettingsState(
+    val serverType: ServerType = ServerType.Subsonic,
     val policy: QualityPolicy = QualityPolicy.Original,
     val allowMobileOriginal: Boolean = false,
     val wifiOnlyCache: Boolean = true,

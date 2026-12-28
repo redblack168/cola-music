@@ -28,17 +28,26 @@ object SubsonicUrls {
         return "${config.baseUrl.trimEnd('/')}/rest/download.view?$params"
     }
 
+    // Per-process stable salt for cover art URLs so Coil's memory & disk cache
+    // actually hits across Compose recompositions instead of busting cache on
+    // every frame. Stream/download calls still generate a fresh per-request salt.
+    private val coverSalt: String by lazy { randomHex(16) }
+
     fun coverArtUrl(config: SubsonicConfig, coverArtId: String, size: Int? = 640): String {
         val extras = buildMap {
             put("id", coverArtId)
             if (size != null) put("size", size.toString())
         }
-        val params = buildParams(config, extras)
+        val params = buildParams(config, extras, fixedSalt = coverSalt)
         return "${config.baseUrl.trimEnd('/')}/rest/getCoverArt.view?$params"
     }
 
-    private fun buildParams(cfg: SubsonicConfig, extras: Map<String, String>): String {
-        val salt = randomHex(16)
+    private fun buildParams(
+        cfg: SubsonicConfig,
+        extras: Map<String, String>,
+        fixedSalt: String? = null,
+    ): String {
+        val salt = fixedSalt ?: randomHex(16)
         val token = md5Hex(cfg.password + salt)
         val base = linkedMapOf(
             "u" to cfg.username,
@@ -67,5 +76,5 @@ object SubsonicUrls {
     }
 
     private fun urlEncode(s: String): String =
-        java.net.URLEncoder.encode(s, Charsets.UTF_8).replace("+", "%20")
+        java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 }

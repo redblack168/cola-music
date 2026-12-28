@@ -28,20 +28,35 @@ class PlexAuthInterceptor @Inject constructor(
         val host = originalUrl.host
 
         // plex.tv sign-in is called via @Url — don't rewrite those.
-        if (host.endsWith("plex.tv")) {
+        if (host == "plex.tv" || host.endsWith(".plex.tv")) {
             return chain.proceed(original)
         }
 
-        val config = configSource() ?: return chain.proceed(original)
-        val target = runCatching { config.baseUrl.toHttpUrl() }.getOrElse {
+        val config = configSource() ?: return okhttp3.Response.Builder()
+            .request(original)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(401)
+            .message("No Plex session")
+            .body(okhttp3.ResponseBody.Companion.run { "".toResponseBody(null) })
+            .build()
+        val target = runCatching { config.baseUrl.trimEnd('/').toHttpUrl() }.getOrElse {
             Logx.w("plex", "Bad baseUrl in PlexConfig: ${config.baseUrl}")
-            return chain.proceed(original)
+            throw IOException("Invalid Plex server URL: ${config.baseUrl}", it)
+        }
+
+        val basePrefix = target.encodedPath.trimEnd('/')
+        val originalPath = originalUrl.encodedPath
+        val prefixedPath = if (basePrefix.isBlank() || originalPath.startsWith("$basePrefix/")) {
+            originalPath
+        } else {
+            basePrefix + originalPath
         }
 
         val rewritten = originalUrl.newBuilder()
             .scheme(target.scheme)
             .host(target.host)
             .port(target.port)
+            .encodedPath(prefixedPath)
             .build()
 
         val req = original.newBuilder()
