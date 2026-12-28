@@ -3,11 +3,14 @@ package com.colamusic.core.network
 import com.colamusic.core.common.Outcome
 import com.colamusic.core.model.Album
 import com.colamusic.core.model.Artist
+import com.colamusic.core.model.LibraryScanStatus
+import com.colamusic.core.model.MusicFolder
 import com.colamusic.core.model.Playlist
 import com.colamusic.core.model.SearchResult
 import com.colamusic.core.model.Song
 import com.colamusic.core.network.emby.EmbyRepository
 import com.colamusic.core.network.plex.PlexRepository
+import kotlinx.coroutines.flow.StateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,6 +45,16 @@ class DispatchingMusicServerRepository @Inject constructor(
         }
 
     override val currentConfig: SubsonicConfig? get() = active.currentConfig
+
+    override val selectedMusicFolderId: StateFlow<String?> get() = subsonic.selectedMusicFolderId
+
+    override fun selectMusicFolder(folderId: String?) = active.selectMusicFolder(folderId)
+
+    override suspend fun musicFolders(): Outcome<List<MusicFolder>> = active.musicFolders()
+
+    override suspend fun triggerScan(): Outcome<LibraryScanStatus> = active.triggerScan()
+
+    override suspend fun scanStatus(): Outcome<LibraryScanStatus> = active.scanStatus()
 
     override suspend fun ping(): Outcome<Boolean> = active.ping()
 

@@ -178,7 +178,6 @@ fun ColaNavGraph(
                         onOpenNowPlaying = { nav.navigate(Routes.NowPlaying) },
                         onAlbumClick = { nav.navigate(Routes.album(it.id)) },
                         onArtistClick = { nav.navigate(Routes.artist(it.id, it.name)) },
-                        onOpenBridgeSettings = { nav.navigate(Routes.Bridge) },
                     )
                 }
                 composable(Routes.Settings) {

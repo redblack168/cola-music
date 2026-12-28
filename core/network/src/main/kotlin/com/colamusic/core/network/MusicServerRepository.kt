@@ -3,8 +3,13 @@ package com.colamusic.core.network
 import com.colamusic.core.common.Outcome
 import com.colamusic.core.model.Album
 import com.colamusic.core.model.Artist
+import com.colamusic.core.model.LibraryScanStatus
+import com.colamusic.core.model.MusicFolder
 import com.colamusic.core.model.Playlist
 import com.colamusic.core.model.SearchResult
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Abstraction over "a self-hosted music server". Features depend on this
@@ -20,6 +25,20 @@ import com.colamusic.core.model.SearchResult
  */
 interface MusicServerRepository {
     val currentConfig: SubsonicConfig?
+
+    /** Active music-folder filter (`null` means all music folders combined). */
+    val selectedMusicFolderId: StateFlow<String?>
+        get() = MutableStateFlow(null)
+
+    fun selectMusicFolder(folderId: String?) {}
+
+    suspend fun musicFolders(): Outcome<List<MusicFolder>> = Outcome.Success(emptyList())
+
+    suspend fun triggerScan(): Outcome<LibraryScanStatus> =
+        Outcome.Success(LibraryScanStatus(scanning = false, supported = false))
+
+    suspend fun scanStatus(): Outcome<LibraryScanStatus> =
+        Outcome.Success(LibraryScanStatus(scanning = false, supported = false))
 
     suspend fun ping(): Outcome<Boolean>
     suspend fun login(config: SubsonicConfig): Outcome<SessionProbe>
@@ -51,4 +70,30 @@ interface MusicServerRepository {
     suspend fun unstar(songId: String? = null, albumId: String? = null, artistId: String? = null): Outcome<Unit>
 
     suspend fun scrobble(songId: String): Outcome<Unit>
+}
+
+/**
+ * Triggers a server-side library scan (e.g. Navidrome `startScan.view`) and polls
+ * `getScanStatus.view` briefly until the scan finishes or [maxWaitMs] elapses.
+ * Gracefully no-ops if the backend or account lacks scan permission.
+ */
+suspend fun MusicServerRepository.scanAndWait(
+    maxWaitMs: Long = 12_000L,
+    pollIntervalMs: Long = 1_000L,
+    onProgress: (LibraryScanStatus) -> Unit = {},
+): LibraryScanStatus {
+    val startOutcome = triggerScan()
+    var status = (startOutcome as? Outcome.Success)?.value
+        ?: return LibraryScanStatus(scanning = false, supported = false)
+    onProgress(status)
+    if (!status.supported || !status.scanning) return status
+
+    val deadline = System.currentTimeMillis() + maxWaitMs
+    while (status.scanning && System.currentTimeMillis() < deadline) {
+        delay(pollIntervalMs)
+        val poll = scanStatus()
+        status = (poll as? Outcome.Success)?.value ?: break
+        onProgress(status)
+    }
+    return status
 }

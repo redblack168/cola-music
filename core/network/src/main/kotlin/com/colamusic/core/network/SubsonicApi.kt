@@ -7,10 +7,12 @@ import com.colamusic.core.network.dto.ArtistsResponse
 import com.colamusic.core.network.dto.BaseResponse
 import com.colamusic.core.network.dto.LegacyLyricsResponse
 import com.colamusic.core.network.dto.LyricsListResponse
+import com.colamusic.core.network.dto.MusicFoldersResponse
 import com.colamusic.core.network.dto.OpenSubsonicExtensionsResponse
 import com.colamusic.core.network.dto.PlaylistDetailResponse
 import com.colamusic.core.network.dto.PlaylistsResponse
 import com.colamusic.core.network.dto.RandomSongsResponse
+import com.colamusic.core.network.dto.ScanStatusResponse
 import com.colamusic.core.network.dto.Search3Response
 import com.colamusic.core.network.dto.StarredResponse
 import com.colamusic.core.network.dto.SubsonicEnvelope
@@ -29,6 +31,15 @@ interface SubsonicApi {
 
     @GET("rest/getOpenSubsonicExtensions.view")
     suspend fun getOpenSubsonicExtensions(): SubsonicEnvelope<OpenSubsonicExtensionsResponse>
+
+    @GET("rest/getMusicFolders.view")
+    suspend fun getMusicFolders(): SubsonicEnvelope<MusicFoldersResponse>
+
+    @GET("rest/startScan.view")
+    suspend fun startScan(): SubsonicEnvelope<ScanStatusResponse>
+
+    @GET("rest/getScanStatus.view")
+    suspend fun getScanStatus(): SubsonicEnvelope<ScanStatusResponse>
 
     @GET("rest/getArtists.view")
     suspend fun getArtists(
@@ -67,10 +78,13 @@ interface SubsonicApi {
         @Query("artistCount") artistCount: Int = 20,
         @Query("albumCount") albumCount: Int = 20,
         @Query("songCount") songCount: Int = 50,
+        @Query("musicFolderId") musicFolderId: String? = null,
     ): SubsonicEnvelope<Search3Response>
 
     @GET("rest/getStarred2.view")
-    suspend fun getStarred2(): SubsonicEnvelope<StarredResponse>
+    suspend fun getStarred2(
+        @Query("musicFolderId") musicFolderId: String? = null,
+    ): SubsonicEnvelope<StarredResponse>
 
     @GET("rest/star.view")
     suspend fun star(

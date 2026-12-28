@@ -49,9 +49,40 @@ class LyricsResolver @Inject constructor(
             "resolving \"${request.title}\" / \"${request.artist}\" across ${enabledProviders.size} providers",
         )
 
-        val candidates = fetchConcurrently(enabledProviders, request)
+        val (localProviders, externalProviders) = enabledProviders.partition {
+            it.source == LyricsSource.Navidrome || it.source == LyricsSource.NavidromeLegacy
+        }
+
+        // Local-first: query Navidrome first so embedded/server synced lyrics return immediately
+        // without blocking on or contacting external services.
+        val localCandidates = if (localProviders.isNotEmpty()) {
+            fetchConcurrently(localProviders, request)
+        } else emptyList()
+        val localScored = withContext(Dispatchers.Default) {
+            localCandidates.map { c -> score(request, c) }
+        }
+        val bestLocal = localScored.maxByOrNull { it.total }
+        if (bestLocal != null && bestLocal.candidate.isSynced && bestLocal.total >= LOCAL_FAST_PATH_THRESHOLD) {
+            Logx.i(
+                "resolver",
+                "local-first hit: ${bestLocal.candidate.source} score=${"%.3f".format(bestLocal.total)}",
+            )
+            return Lyrics(
+                songId = request.songId,
+                source = bestLocal.candidate.source,
+                isSynced = bestLocal.candidate.isSynced,
+                lines = bestLocal.candidate.lines,
+                confidence = bestLocal.total,
+                fetchedAtMs = System.currentTimeMillis(),
+                raw = bestLocal.candidate.raw,
+            )
+        }
+
+        val externalCandidates = if (externalProviders.isNotEmpty()) {
+            fetchConcurrently(externalProviders, request)
+        } else emptyList()
         val allScored = withContext(Dispatchers.Default) {
-            candidates.map { c ->
+            localScored + externalCandidates.map { c ->
                 score(request, c).also { scored ->
                     Logx.d(
                         "resolver",
@@ -152,6 +183,7 @@ class LyricsResolver @Inject constructor(
 
     companion object {
         private const val THRESHOLD_MINIMUM = 0.40f
+        private const val LOCAL_FAST_PATH_THRESHOLD = 0.70f
         private const val PROVIDER_TIMEOUT_MS = 8_000L
     }
 }

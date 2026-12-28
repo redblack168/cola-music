@@ -34,9 +34,9 @@ import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -85,7 +85,6 @@ fun SearchScreen(
     onOpenNowPlaying: () -> Unit,
     onAlbumClick: (Album) -> Unit,
     onArtistClick: (Artist) -> Unit,
-    onOpenBridgeSettings: () -> Unit = {},
     vm: SearchViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -98,17 +97,40 @@ fun SearchScreen(
             .fillMaxSize()
             .statusBarsPadding(),
     ) {
-        Text(
-            "搜索",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "搜索",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = vm::scanAndRefresh, enabled = !state.scanning) {
+                if (state.scanning) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                } else {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "扫描并刷新曲库",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
 
         OutlinedTextField(
             value = state.query,
             onValueChange = vm::updateQuery,
-            placeholder = { Text("搜索歌曲、专辑、艺术家或 PT 无损资源") },
+            placeholder = {
+                Text(
+                    if (state.bridgeConfigured) "搜索歌曲、专辑、艺术家或 PT 无损资源"
+                    else "搜索歌曲、专辑、艺术家（支持简繁与拼音）"
+                )
+            },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = if (state.query.isNotEmpty()) {
                 {
@@ -129,7 +151,7 @@ fun SearchScreen(
                 .padding(horizontal = 16.dp),
         )
 
-        if (state.busy || state.ptBusy) {
+        if (state.busy || state.ptBusy || state.scanning) {
             Spacer(Modifier.height(6.dp))
             LinearProgressIndicator(
                 modifier = Modifier
@@ -139,6 +161,15 @@ fun SearchScreen(
             )
         } else {
             Spacer(Modifier.height(8.dp))
+        }
+
+        state.scanStatusText?.let { scanMsg ->
+            Text(
+                scanMsg,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
+            )
         }
 
         state.actionBanner?.let { msg ->
@@ -247,17 +278,42 @@ fun SearchScreen(
                     item(key = "initial-empty") {
                         EmptyStateView(
                             icon = Icons.Default.Search,
-                            title = "探索你的曲库与无损资源",
+                            title = "探索你的曲库",
                             subtitle = if (state.bridgeConfigured) {
-                                "优先播放曲库最高音质；未找到时自动通过 fnOS 搜索 DIC / M-Team / 52PT / 1PTBA。"
+                                "优先播放曲库最高音质；未找到时自动通过 fnOS Bridge 搜索无损资源。"
                             } else {
-                                "支持简繁体自动匹配、音质优选；连接 fnOS Bridge 后还可一键搜 PT 无损并下载播放。"
+                                "支持简繁体自动匹配、中文子串与拼音首字母检索，并自动优选最高音质版本。"
                             },
                         )
                     }
                 }
             } else if (state.busy && !hasAnyLibraryResult) {
                 items(5, key = { "skel-$it" }) { SongRowSkeleton() }
+            }
+
+            state.searchError?.let { err ->
+                item(key = "search-error") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                    ) {
+                        Row(
+                            Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "曲库搜索连接失败：$err",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { vm.updateQuery(state.query) }) { Text("重试") }
+                        }
+                    }
+                }
             }
 
             // Phase 1: Best-Quality Match Hero Card (when library has matching songs)
@@ -384,15 +440,15 @@ fun SearchScreen(
                 }
             }
 
-            // Phase 3: PT Search Trigger / Results / Setup Prompt
+            // Local-first empty state (or optional PT search when user explicitly enabled Bridge)
             if (state.query.isNotBlank() && state.searched) {
                 if (!state.bridgeConfigured) {
-                    if (!hasAnyLibraryResult) {
-                        item(key = "no-results-setup-bridge") {
+                    if (!hasAnyLibraryResult && state.searchError == null) {
+                        item(key = "no-results-local") {
                             EmptyStateView(
                                 icon = Icons.Default.SearchOff,
                                 title = "曲库未找到「${state.query}」",
-                                subtitle = "连接你的 fnOS Bridge 后，可直接搜索 DIC / M-Team / 52PT / 1PTBA 最高音质并推送到 qBittorrent 下载播放。",
+                                subtitle = "若刚刚导入了新音乐，点击下方按钮可立即触发 Navidrome 扫库并刷新搜索结果。",
                             )
                             Row(
                                 Modifier
@@ -401,12 +457,13 @@ fun SearchScreen(
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 FilledTonalButton(
-                                    onClick = onOpenBridgeSettings,
+                                    onClick = vm::scanAndRefresh,
+                                    enabled = !state.scanning,
                                     shape = RoundedCornerShape(12.dp),
                                 ) {
-                                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("配置 fnOS Bridge")
+                                    Text(if (state.scanning) "正在扫库刷新…" else "扫描并刷新曲库")
                                 }
                             }
                         }

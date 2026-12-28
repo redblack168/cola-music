@@ -1,15 +1,25 @@
 package com.colamusic.feature.library
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Tab
@@ -67,12 +77,61 @@ fun LibraryScreen(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = vm::refresh, enabled = !state.loading) {
-                Icon(
-                    Icons.Default.Refresh,
-                    contentDescription = "刷新曲库",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            IconButton(
+                onClick = vm::scanAndRefresh,
+                enabled = !state.loading && !state.scanning,
+            ) {
+                if (state.scanning) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                } else {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "扫描并刷新曲库",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        if (state.scanning) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .height(2.dp),
+            )
+            state.scanMessage?.let { msg ->
+                Text(
+                    msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
+            }
+        }
+
+        if (state.musicFolders.size >= 2) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "folder-all") {
+                    FilterChip(
+                        selected = state.selectedFolderId == null,
+                        onClick = { vm.selectFolder(null) },
+                        label = { Text("全部目录 (${state.musicFolders.size})") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                    )
+                }
+                items(state.musicFolders, key = { "folder-${it.id}" }) { folder ->
+                    FilterChip(
+                        selected = state.selectedFolderId == folder.id,
+                        onClick = { vm.selectFolder(folder.id) },
+                        label = { Text(folder.name) },
+                    )
+                }
             }
         }
 

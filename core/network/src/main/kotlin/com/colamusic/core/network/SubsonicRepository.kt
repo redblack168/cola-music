@@ -5,6 +5,8 @@ import com.colamusic.core.common.Outcome
 import com.colamusic.core.common.outcome
 import com.colamusic.core.model.Album
 import com.colamusic.core.model.Artist
+import com.colamusic.core.model.LibraryScanStatus
+import com.colamusic.core.model.MusicFolder
 import com.colamusic.core.model.Playlist
 import com.colamusic.core.model.SearchResult
 import com.colamusic.core.model.Song
@@ -15,6 +17,7 @@ import com.colamusic.core.network.dto.PlaylistDetailDto
 import com.colamusic.core.network.dto.PlaylistDto
 import com.colamusic.core.network.dto.Search3Body
 import com.colamusic.core.network.dto.SongDto
+import kotlinx.coroutines.flow.StateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -22,8 +25,53 @@ import javax.inject.Singleton
 class SubsonicRepository @Inject constructor(
     private val api: SubsonicApi,
     private val sessionStore: SessionStore,
+    private val folderStore: MusicFolderSelectionStore,
 ) : MusicServerRepository {
     override val currentConfig: SubsonicConfig? get() = sessionStore.current.value
+
+    override val selectedMusicFolderId: StateFlow<String?> get() = folderStore.selectedFolderId
+
+    override fun selectMusicFolder(folderId: String?) = folderStore.select(folderId)
+
+    override suspend fun musicFolders(): Outcome<List<MusicFolder>> = outcome {
+        val r = api.getMusicFolders().response
+        checkOk(r.status, r.error, "musicFolders")
+        r.musicFolders?.musicFolder.orEmpty().map { dto ->
+            val idStr = dto.id.content
+            MusicFolder(
+                id = idStr,
+                name = dto.name?.takeIf { it.isNotBlank() } ?: "目录 $idStr",
+            )
+        }
+    }
+
+    override suspend fun triggerScan(): Outcome<LibraryScanStatus> = outcome {
+        val r = api.startScan().response
+        if (r.status != "ok") {
+            // Subsonic error code 50 = "User is not authorized for the given operation" (non-admin account).
+            if (r.error?.code == 50) {
+                return@outcome LibraryScanStatus(scanning = false, supported = false)
+            }
+            checkOk(r.status, r.error, "startScan")
+        }
+        val body = r.scanStatus
+        LibraryScanStatus(
+            scanning = body?.scanning ?: false,
+            count = body?.count,
+            supported = true,
+        )
+    }
+
+    override suspend fun scanStatus(): Outcome<LibraryScanStatus> = outcome {
+        val r = api.getScanStatus().response
+        checkOk(r.status, r.error, "getScanStatus")
+        val body = r.scanStatus
+        LibraryScanStatus(
+            scanning = body?.scanning ?: false,
+            count = body?.count,
+            supported = true,
+        )
+    }
 
     override suspend fun ping(): Outcome<Boolean> = outcome {
         val resp = api.ping().response
@@ -43,6 +91,7 @@ class SubsonicRepository @Inject constructor(
                 api.getOpenSubsonicExtensions().response.openSubsonicExtensions
             }.getOrDefault(emptyList())
             sessionStore.save(config)
+            folderStore.clear()
             SessionProbe(
                 serverVersion = ping.serverVersion,
                 openSubsonic = ping.openSubsonic,
@@ -53,32 +102,35 @@ class SubsonicRepository @Inject constructor(
         }
     }
 
-    override fun logout() = sessionStore.clear()
+    override fun logout() {
+        folderStore.clear()
+        sessionStore.clear()
+    }
 
     private fun checkOk(status: String, err: com.colamusic.core.network.dto.SubsonicError?, op: String) {
         if (status != "ok") error(err?.message ?: "$op failed: $status")
     }
 
     override suspend fun newest(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        val r = api.getAlbumList2("newest", size = size, offset = offset).response
+        val r = api.getAlbumList2("newest", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "newest")
         r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun recent(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        val r = api.getAlbumList2("recent", size = size, offset = offset).response
+        val r = api.getAlbumList2("recent", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "recent")
         r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun frequent(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        val r = api.getAlbumList2("frequent", size = size, offset = offset).response
+        val r = api.getAlbumList2("frequent", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "frequent")
         r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun starred(): Outcome<SearchResult> = outcome {
-        val r = api.getStarred2().response
+        val r = api.getStarred2(musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "starred")
         val s = r.starred2
         SearchResult(
@@ -89,13 +141,13 @@ class SubsonicRepository @Inject constructor(
     }
 
     override suspend fun allAlbumsByName(size: Int, offset: Int): Outcome<List<Album>> = outcome {
-        val r = api.getAlbumList2("alphabeticalByName", size = size, offset = offset).response
+        val r = api.getAlbumList2("alphabeticalByName", size = size, offset = offset, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "allAlbumsByName")
         r.albumList2?.album.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun artists(): Outcome<List<Artist>> = outcome {
-        val r = api.getArtists().response
+        val r = api.getArtists(musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "artists")
         r.artists?.index.orEmpty()
             .flatMap { it.artist }
@@ -116,13 +168,13 @@ class SubsonicRepository @Inject constructor(
     }
 
     override suspend fun randomSongs(size: Int): Outcome<List<Song>> = outcome {
-        val r = api.getRandomSongs(size = size).response
+        val r = api.getRandomSongs(size = size, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "randomSongs")
         r.randomSongs?.song.orEmpty().map { it.toDomain() }
     }
 
     override suspend fun search(query: String): Outcome<SearchResult> = outcome {
-        val r = api.search3(query).response
+        val r = api.search3(query, musicFolderId = folderStore.current()).response
         checkOk(r.status, r.error, "search")
         val s = r.searchResult3 ?: Search3Body()
         SearchResult(

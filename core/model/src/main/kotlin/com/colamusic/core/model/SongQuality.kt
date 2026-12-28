@@ -120,13 +120,20 @@ object SongQualityRanker {
     /**
      * Groups duplicate versions of the same track while preserving first-seen relevance order,
      * picking the highest-quality file as [RankedSongGroup.best].
+     *
+     * Callers may supply [normalizePart] (e.g. OpenCC Traditional→Simplified + NFKC) so
+     * duplicate copies across multiple Navidrome music folders collapse cleanly even when
+     * tags differ in Chinese script or punctuation.
      */
-    fun groupAndRank(songs: List<Song>): List<RankedSongGroup> {
+    fun groupAndRank(
+        songs: List<Song>,
+        normalizePart: (String) -> String = ::normalizeKeyPart,
+    ): List<RankedSongGroup> {
         if (songs.isEmpty()) return emptyList()
 
         val buckets = LinkedHashMap<String, MutableList<Song>>()
         for (song in songs) {
-            val key = dedupKey(song)
+            val key = dedupKey(song, normalizePart)
             buckets.getOrPut(key) { mutableListOf() }.add(song)
         }
 
@@ -143,9 +150,9 @@ object SongQualityRanker {
         }
     }
 
-    private fun dedupKey(song: Song): String {
-        val normTitle = normalizeKeyPart(song.title)
-        val normArtist = normalizeKeyPart(song.artist.orEmpty())
+    private fun dedupKey(song: Song, normalizePart: (String) -> String): String {
+        val normTitle = normalizeKeyPart(normalizePart(song.title))
+        val normArtist = normalizeKeyPart(normalizePart(song.artist.orEmpty()))
         // If artist is missing, include a 5-second duration bucket so distinct songs with
         // the same title aren't collapsed together accidentally.
         return if (normArtist.isNotEmpty()) {
@@ -155,8 +162,10 @@ object SongQualityRanker {
         }
     }
 
-    private fun normalizeKeyPart(raw: String): String =
-        raw.trim().lowercase(Locale.ROOT).replace(PUNCT_WS_REGEX, "")
+    private fun normalizeKeyPart(raw: String): String {
+        val nfkc = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC)
+        return nfkc.trim().lowercase(Locale.ROOT).replace(PUNCT_WS_REGEX, "")
+    }
 
     private fun formatKhz(sampleRateHz: Int): String {
         val khz = sampleRateHz / 1000.0

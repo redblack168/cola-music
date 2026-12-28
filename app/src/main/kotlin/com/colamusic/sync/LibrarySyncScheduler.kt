@@ -8,7 +8,12 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.colamusic.core.common.LibrarySyncTrigger
+import dagger.Binds
+import dagger.Module
+import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -16,16 +21,18 @@ import javax.inject.Singleton
 @Singleton
 class LibrarySyncScheduler @Inject constructor(
     @ApplicationContext private val context: Context,
-) {
+) : LibrarySyncTrigger {
     private val wm = WorkManager.getInstance(context)
 
-    fun runOnceNow() {
+    override fun syncNow(replaceExisting: Boolean) = runOnceNow(replaceExisting)
+
+    fun runOnceNow(replaceExisting: Boolean = false) {
         val req = OneTimeWorkRequestBuilder<AlbumSyncWorker>()
             .setConstraints(netConstraints())
             .build()
         wm.enqueueUniqueWork(
             AlbumSyncWorker.UNIQUE_NAME,
-            ExistingWorkPolicy.KEEP,
+            if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
             req,
         )
     }
@@ -44,4 +51,11 @@ class LibrarySyncScheduler @Inject constructor(
     private fun netConstraints() = Constraints.Builder()
         .setRequiredNetworkType(NetworkType.CONNECTED)
         .build()
+}
+
+@Module
+@InstallIn(SingletonComponent::class)
+abstract class LibrarySyncModule {
+    @Binds
+    abstract fun bindLibrarySyncTrigger(impl: LibrarySyncScheduler): LibrarySyncTrigger
 }

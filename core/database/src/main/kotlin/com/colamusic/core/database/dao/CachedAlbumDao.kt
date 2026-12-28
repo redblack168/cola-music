@@ -22,5 +22,11 @@ interface CachedAlbumDao {
     """)
     suspend fun searchNormalized(q: String): List<CachedAlbumEntity>
 
+    @Query("SELECT id FROM cached_albums")
+    suspend fun allIds(): List<String>
+
+    @Query("DELETE FROM cached_albums WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
     @Query("DELETE FROM cached_albums") suspend fun clear()
 }

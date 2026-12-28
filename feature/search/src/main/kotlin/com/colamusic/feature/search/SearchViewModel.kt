@@ -1,9 +1,12 @@
 package com.colamusic.feature.search
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.colamusic.core.common.LibrarySyncTrigger
 import com.colamusic.core.common.Outcome
 import com.colamusic.core.database.dao.AlbumSearchDao
+import com.colamusic.core.database.dao.CachedAlbumDao
 import com.colamusic.core.database.entity.CachedAlbumEntity
 import com.colamusic.core.database.search.FtsQuery
 import com.colamusic.core.lyrics.normalize.TextNormalizer
@@ -18,9 +21,11 @@ import com.colamusic.core.network.bridge.BridgeConfigStore
 import com.colamusic.core.network.bridge.PtDownloadJob
 import com.colamusic.core.network.bridge.PtDownloadRequest
 import com.colamusic.core.network.bridge.PtTorrentCandidate
+import com.colamusic.core.network.scanAndWait
 import com.colamusic.core.player.PlayerController
 import com.colamusic.core.player.StreamPolicy
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -29,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -39,9 +45,12 @@ import javax.inject.Inject
 
 @HiltViewModel
 class SearchViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val repo: MusicServerRepository,
     private val normalizer: TextNormalizer,
     private val ftsDao: AlbumSearchDao,
+    private val cachedAlbumDao: CachedAlbumDao,
+    private val syncTrigger: LibrarySyncTrigger,
     private val history: SearchHistoryStore,
     private val controller: PlayerController,
     private val streamPolicy: StreamPolicy,
@@ -59,6 +68,7 @@ class SearchViewModel @Inject constructor(
     private var searchJob: Job? = null
     private var ptSearchJob: Job? = null
     private var jobsPollJob: Job? = null
+    private var scanJob: Job? = null
 
     init {
         bridgeConfigStore.config.onEach { cfg ->
@@ -75,6 +85,14 @@ class SearchViewModel @Inject constructor(
                 _state.update { it.copy(jobs = emptyList()) }
             }
         }.launchIn(viewModelScope)
+
+        repo.selectedMusicFolderId
+            .drop(1)
+            .onEach {
+                val q = _state.value.query
+                if (q.isNotBlank()) runSearch(q, immediate = true)
+            }
+            .launchIn(viewModelScope)
     }
 
     fun coverUrl(coverArt: String?): String? = streamPolicy.coverArtUrl(coverArt, 160)
@@ -100,6 +118,7 @@ class SearchViewModel @Inject constructor(
         _state.update {
             it.copy(
                 query = raw,
+                searchError = null,
                 ptBusy = false,
                 ptSearched = false,
                 ptResults = emptyList(),
@@ -118,55 +137,157 @@ class SearchViewModel @Inject constructor(
                     rankedSongs = emptyList(),
                     busy = false,
                     searched = false,
+                    searchError = null,
                 )
             }
             searchJob?.cancel()
             return
         }
+        runSearch(raw, immediate = false)
+    }
+
+    /**
+     * Triggers a Navidrome server scan (`startScan.view`), waits briefly for it to settle,
+     * refreshes the local Room/FTS Chinese search index, and re-runs the current query.
+     * Works 100% locally against Navidrome with zero bridge or external services.
+     */
+    fun scanAndRefresh() {
+        if (scanJob?.isActive == true) return
+        scanJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    scanning = true,
+                    scanStatusText = "正在扫描曲库…",
+                    actionBanner = null,
+                )
+            }
+            val finalStatus = repo.scanAndWait(maxWaitMs = 12_000L, pollIntervalMs = 1_000L) { st ->
+                val count = st.count
+                val msg = if (count != null && count > 0) {
+                    "正在扫描曲库（已索引 $count 首）…"
+                } else {
+                    "正在扫描曲库…"
+                }
+                _state.update { it.copy(scanStatusText = msg) }
+            }
+            syncTrigger.syncNow(replaceExisting = true)
+            val summary = when {
+                !finalStatus.supported -> "已刷新曲库索引"
+                finalStatus.scanning -> "后台仍在扫库，已刷新当前结果"
+                finalStatus.count != null -> "扫库完成（共 ${finalStatus.count} 首）"
+                else -> "曲库扫描并刷新完成"
+            }
+            _state.update {
+                it.copy(
+                    scanning = false,
+                    scanStatusText = null,
+                    actionBanner = summary,
+                )
+            }
+            val currentQuery = _state.value.query
+            if (currentQuery.isNotBlank()) {
+                runSearch(currentQuery, immediate = true)
+            }
+        }
+    }
+
+    private fun runSearch(raw: String, immediate: Boolean) {
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            delay(250)
-            _state.update { it.copy(busy = true) }
-            val normalized = normalizer.normalize(raw)
+            if (!immediate) delay(250)
+            _state.update { it.copy(busy = true, searchError = null) }
+            val trimmed = raw.trim()
+            // Pass appContext so full OpenCC Traditional -> Simplified dictionary loads on first search.
+            val normalized = normalizer.normalize(trimmed, appContext)
+            val searchable = normalizer.searchableTitle(trimmed)
             val match = FtsQuery.build(normalized)
 
-            val merged = coroutineScope {
-                val serverRawD = async { (repo.search(raw) as? Outcome.Success)?.value }
+            val (merged, serverError) = coroutineScope {
+                val serverRawD = async { repo.search(trimmed) }
                 val serverNormD = async {
-                    if (normalized.isNotBlank() && normalized != raw.lowercase().trim())
-                        (repo.search(normalized) as? Outcome.Success)?.value
-                    else null
+                    if (normalized.isNotBlank() && normalized != trimmed.lowercase()) {
+                        repo.search(normalized)
+                    } else null
                 }
-                val localAlbumsD = async {
+                val serverSearchableD = async {
+                    if (searchable.isNotBlank() &&
+                        !searchable.equals(trimmed, ignoreCase = true) &&
+                        !searchable.equals(normalized, ignoreCase = true)
+                    ) {
+                        repo.search(searchable)
+                    } else null
+                }
+                val localFtsD = async {
                     if (match.isBlank()) emptyList()
-                    else runCatching { ftsDao.searchMatch(match) }
-                        .getOrDefault(emptyList())
+                    else runCatching { ftsDao.searchMatch(match) }.getOrDefault(emptyList())
                 }
-                val a: SearchResult? = serverRawD.await()
-                val b: SearchResult? = serverNormD.await()
-                val locals: List<Album> = localAlbumsD.await().map { it.toDomain() }
-                mergeResults(a, b, locals)
+                val localSubstrD = async {
+                    searchLocalAlbumsSubstring(normalized)
+                }
+
+                val rawOutcome = serverRawD.await()
+                val normOutcome = serverNormD.await()
+                val searchableOutcome = serverSearchableD.await()
+
+                val results = listOfNotNull(
+                    (rawOutcome as? Outcome.Success)?.value,
+                    (normOutcome as? Outcome.Success)?.value,
+                    (searchableOutcome as? Outcome.Success)?.value,
+                )
+                val localAlbums = (localFtsD.await() + localSubstrD.await())
+                    .distinctBy { it.id }
+                    .map { it.toDomain() }
+
+                val err = if (results.isEmpty()) {
+                    (rawOutcome as? Outcome.Failure)?.let { it.message ?: it.error.message }
+                } else null
+
+                mergeResults(results, localAlbums) to err
             }
-            val ranked = SongQualityRanker.groupAndRank(merged.songs)
+
+            // Collapse duplicate tracks across multiple Navidrome folders using full Chinese normalization.
+            val ranked = SongQualityRanker.groupAndRank(merged.songs) { part ->
+                normalizer.normalize(part, appContext)
+            }
             _state.update {
                 it.copy(
                     busy = false,
                     searched = true,
                     result = merged,
                     rankedSongs = ranked,
+                    searchError = serverError,
                 )
             }
 
             val hasResults = merged.artists.isNotEmpty() ||
                 merged.albums.isNotEmpty() ||
                 ranked.isNotEmpty()
-            if (hasResults) history.record(raw)
+            if (hasResults) history.record(trimmed)
 
-            // Phase 3: Automatically search PT sites via fnOS Bridge when song not found in library
+            // Only query optional fnOS Bridge if the user explicitly configured & enabled it.
             val bridgeCfg = bridgeConfigStore.current()
-            if (ranked.isEmpty() && bridgeCfg.isConfigured && bridgeCfg.autoSearchPtWhenMissing) {
-                searchPt(raw)
+            if (ranked.isEmpty() && serverError == null && bridgeCfg.isConfigured && bridgeCfg.autoSearchPtWhenMissing) {
+                searchPt(trimmed)
             }
+        }
+    }
+
+    /**
+     * SQLite FTS4 default tokenizer splits only on whitespace/punctuation, so searching a CJK
+     * substring like "杰伦" fails to match "周杰伦" in FTS4. This LIKE query covers both single
+     * CJK substrings and multi-token queries ("杰伦 惠美") against the local normalized album cache.
+     */
+    private suspend fun searchLocalAlbumsSubstring(normalized: String): List<CachedAlbumEntity> {
+        if (normalized.isBlank()) return emptyList()
+        val tokens = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return emptyList()
+        val seedToken = tokens.maxByOrNull { it.length } ?: return emptyList()
+        val candidates = runCatching { cachedAlbumDao.searchNormalized(seedToken) }
+            .getOrDefault(emptyList())
+        if (tokens.size == 1) return candidates
+        return candidates.filter { album ->
+            val haystack = "${album.nameNormalized} ${album.artistNormalized}"
+            tokens.all { tok -> haystack.contains(tok) }
         }
     }
 
@@ -320,7 +441,6 @@ class SearchViewModel @Inject constructor(
     }
 
     private suspend fun resolveJobPlayQueue(job: PtDownloadJob): Pair<List<Song>, Int>? {
-        // 1. If cola-bridge already matched the Navidrome album, load album tracks & jump to matched song
         job.navidromeAlbumId?.takeIf { it.isNotBlank() }?.let { albumId ->
             val albumOutcome = repo.albumSongs(albumId)
             if (albumOutcome is Outcome.Success && albumOutcome.value.songs.isNotEmpty()) {
@@ -333,7 +453,6 @@ class SearchViewModel @Inject constructor(
             }
         }
 
-        // 2. Fallback: query music server directly with song query / album / title and pick best quality
         val terms = listOfNotNull(
             job.navidromeMatchTitle?.takeIf { it.isNotBlank() },
             job.query.takeIf { it.isNotBlank() },
@@ -344,7 +463,9 @@ class SearchViewModel @Inject constructor(
         for (term in terms) {
             val sr = (repo.search(term) as? Outcome.Success)?.value ?: continue
             if (sr.songs.isNotEmpty()) {
-                val ranked = SongQualityRanker.groupAndRank(sr.songs).map { it.best }
+                val ranked = SongQualityRanker.groupAndRank(sr.songs) { part ->
+                    normalizer.normalize(part, appContext)
+                }.map { it.best }
                 if (ranked.isNotEmpty()) return ranked to 0
             }
             val firstAlbum = sr.albums.firstOrNull()
@@ -359,18 +480,13 @@ class SearchViewModel @Inject constructor(
     }
 
     private fun mergeResults(
-        a: SearchResult?,
-        b: SearchResult?,
+        serverResults: List<SearchResult>,
         localAlbums: List<Album>,
     ): SearchResult {
-        val primary = a ?: SearchResult.Empty
-        val secondary = b ?: SearchResult.Empty
-        val albums = (primary.albums + secondary.albums + localAlbums).distinctBy { it.id }
-        return SearchResult(
-            artists = (primary.artists + secondary.artists).distinctBy { it.id },
-            albums = albums,
-            songs = (primary.songs + secondary.songs).distinctBy { it.id },
-        )
+        val artists = serverResults.flatMap { it.artists }.distinctBy { it.id }
+        val albums = (serverResults.flatMap { it.albums } + localAlbums).distinctBy { it.id }
+        val songs = serverResults.flatMap { it.songs }.distinctBy { it.id }
+        return SearchResult(artists = artists, albums = albums, songs = songs)
     }
 }
 
@@ -378,9 +494,12 @@ data class SearchState(
     val query: String = "",
     val busy: Boolean = false,
     val searched: Boolean = false,
+    val searchError: String? = null,
+    val scanning: Boolean = false,
+    val scanStatusText: String? = null,
     val result: SearchResult = SearchResult.Empty,
     val rankedSongs: List<RankedSongGroup> = emptyList(),
-    // Phase 3: fnOS Bridge + PT Search & Download
+    // Optional fnOS Bridge (inactive unless explicitly enabled by user)
     val bridgeConfigured: Boolean = false,
     val useDicCoupon: Boolean = true,
     val ptBusy: Boolean = false,

@@ -2,6 +2,7 @@ package com.colamusic.feature.home
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.colamusic.core.common.LibrarySyncTrigger
 import com.colamusic.core.common.Outcome
 import com.colamusic.core.database.dao.RecentSongDao
 import com.colamusic.core.database.entity.RecentSongEntity
@@ -10,6 +11,7 @@ import com.colamusic.core.model.Song
 import com.colamusic.core.network.ActiveServerPreferences
 import com.colamusic.core.network.MusicServerRepository
 import com.colamusic.core.network.ServerType
+import com.colamusic.core.network.scanAndWait
 import com.colamusic.core.player.PlayerController
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.async
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -30,6 +33,7 @@ class HomeViewModel @Inject constructor(
     private val repo: MusicServerRepository,
     private val controller: PlayerController,
     private val recentSongDao: RecentSongDao,
+    private val syncTrigger: LibrarySyncTrigger,
     activeServer: ActiveServerPreferences,
 ) : ViewModel() {
     private val _state = MutableStateFlow(HomeState(serverType = activeServer.valueNow()))
@@ -60,6 +64,22 @@ class HomeViewModel @Inject constructor(
                 refresh()
             }
             .launchIn(viewModelScope)
+
+        repo.selectedMusicFolderId
+            .drop(1)
+            .onEach { refresh() }
+            .launchIn(viewModelScope)
+    }
+
+    fun scanAndRefresh() {
+        if (_state.value.scanning) return
+        viewModelScope.launch {
+            _state.update { it.copy(scanning = true) }
+            repo.scanAndWait(maxWaitMs = 12_000L, pollIntervalMs = 1_000L)
+            syncTrigger.syncNow(replaceExisting = true)
+            _state.update { it.copy(scanning = false) }
+            refresh()
+        }
     }
 
     fun refresh() {
@@ -116,6 +136,7 @@ class HomeViewModel @Inject constructor(
 data class HomeState(
     val serverType: ServerType = ServerType.Subsonic,
     val loading: Boolean = true,
+    val scanning: Boolean = false,
     val shuffling: Boolean = false,
     val mostPlayed: List<Album> = emptyList(),
     val recent: List<Album> = emptyList(),

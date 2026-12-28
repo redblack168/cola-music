@@ -76,4 +76,19 @@ class SongQualityRankerTest {
         assertEquals("FLAC 16/44.1k", SongQualityRanker.badge(song("3", suffix = "flac", bitDepth = 16, sampleRate = 44_100)))
         assertEquals("MP3 320k", SongQualityRanker.badge(song("4", suffix = "mp3", bitRate = 320)))
     }
+
+    @Test
+    fun collapsesTraditionalAndSimplifiedChineseDuplicatesAcrossFolders() {
+        val folder1Mp3 = song("f1", title = "愛在西元前", artist = "周杰倫", suffix = "mp3", bitRate = 320)
+        val folder2Flac = song("f2", title = "爱在西元前", artist = "周杰伦", suffix = "flac", bitDepth = 24, sampleRate = 96_000)
+
+        val t2s = mapOf('愛' to '爱', '倫' to '伦')
+        val grouped = SongQualityRanker.groupAndRank(listOf(folder1Mp3, folder2Flac)) { s ->
+            s.map { t2s[it] ?: it }.joinToString("")
+        }
+
+        assertEquals(1, grouped.size)
+        assertEquals("f2", grouped[0].best.id)
+        assertEquals(listOf("f1"), grouped[0].alternates.map { it.id })
+    }
 }

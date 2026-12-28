@@ -67,3 +67,14 @@ data class SearchResult(
 ) {
     companion object { val Empty = SearchResult(emptyList(), emptyList(), emptyList()) }
 }
+
+data class MusicFolder(
+    val id: String,
+    val name: String,
+)
+
+data class LibraryScanStatus(
+    val scanning: Boolean,
+    val count: Int? = null,
+    val supported: Boolean = true,
+)

@@ -31,8 +31,10 @@ class AlbumSyncWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         val appContext = applicationContext
+        val syncingAllFolders = repo.selectedMusicFolderId.value == null
         var offset = 0
         var total = 0
+        val syncedIds = LinkedHashSet<String>()
         while (true) {
             val page = repo.allAlbumsByName(PAGE_SIZE, offset)
             val items = when (page) {
@@ -45,6 +47,7 @@ class AlbumSyncWorker @AssistedInject constructor(
             if (items.isEmpty()) break
             val now = System.currentTimeMillis()
             val entities = items.map { a ->
+                syncedIds += a.id
                 CachedAlbumEntity(
                     id = a.id,
                     name = a.name,
@@ -64,6 +67,9 @@ class AlbumSyncWorker @AssistedInject constructor(
             total += items.size
             if (items.size < PAGE_SIZE) break
             offset += items.size
+        }
+        if (syncingAllFolders) {
+            indexer.pruneStale(syncedIds)
         }
         Logx.i("sync", "album sync complete: $total albums indexed")
         return Result.success()

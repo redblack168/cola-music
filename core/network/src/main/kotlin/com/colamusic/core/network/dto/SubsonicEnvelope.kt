@@ -1,6 +1,7 @@
 package com.colamusic.core.network.dto
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 data class SubsonicEnvelope<T>(
@@ -35,4 +36,41 @@ data class OpenSubsonicExtensionsResponse(
 data class OpenSubsonicExtension(
     val name: String,
     val versions: List<Int>,
+)
+
+@Serializable
+data class MusicFoldersResponse(
+    val status: String,
+    val version: String,
+    val musicFolders: MusicFoldersBody? = null,
+    val error: SubsonicError? = null,
+)
+
+@Serializable
+data class MusicFoldersBody(
+    val musicFolder: List<MusicFolderDto> = emptyList(),
+)
+
+/**
+ * Navidrome / OpenSubsonic returns `id` as a JSON number (e.g. `1`, `2`) on some
+ * versions and as a JSON string (`"1"`) on others; [JsonPrimitive] handles both cleanly.
+ */
+@Serializable
+data class MusicFolderDto(
+    val id: JsonPrimitive,
+    val name: String? = null,
+)
+
+@Serializable
+data class ScanStatusResponse(
+    val status: String,
+    val version: String,
+    val scanStatus: ScanStatusBody? = null,
+    val error: SubsonicError? = null,
+)
+
+@Serializable
+data class ScanStatusBody(
+    val scanning: Boolean = false,
+    val count: Int? = null,
 )

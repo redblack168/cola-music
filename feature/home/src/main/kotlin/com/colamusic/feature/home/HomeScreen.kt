@@ -110,12 +110,19 @@ fun HomeScreen(
                         )
                     }
                 }
-                IconButton(onClick = { vm.refresh() }, enabled = !state.loading) {
-                    Icon(
-                        Icons.Default.Refresh,
-                        contentDescription = "刷新首页",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                IconButton(
+                    onClick = { vm.scanAndRefresh() },
+                    enabled = !state.loading && !state.scanning,
+                ) {
+                    if (state.scanning) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    } else {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "扫描并刷新首页",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
