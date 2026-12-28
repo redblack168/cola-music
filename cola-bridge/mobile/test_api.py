@@ -103,6 +103,68 @@ class PhoneProtocol(TestCase):
         self.assertEqual(self.call("cola/select", b"a"*513)[0], 413)
         self.queue.submit.assert_not_called()
 
+    def test_three_providers_bulk_submit_and_index_offline(self):
+        import feeds
+        import transfer
+        from test_providers import xml
+
+        cfg = {"1ptba": "private1", "52pt": "private2", "dic": "session"}
+        client = Mock()
+        client.get.return_value = []
+        jobs = transfer.Queue(client, "/test/Library B/Music", "from_b", "/test/library.sock",
+                              ":memory:", 1024, "/test/incoming")
+        self.addCleanup(jobs.db.close)
+        search = catalog.CatalogSearch(catalog.lookup)
+        self.addCleanup(search.pool.shutdown)
+
+        def feed(site, key):
+            url = "https://" + feeds.HOSTS[site] + "/download.php?id=23&amp;passkey=" + key
+            return feeds.parse_feed(site, xml(site, url, "Fixture " + site + " FLAC"), key)
+
+        def metadata(req, **kwargs):
+            site = next(site for site, host in feeds.HOSTS.items() if host in req.full_url)
+            return io.BytesIO(sample((site + ".flac").encode(),
+                                     announce=("https://" + feeds.HOSTS[site] + "/announce").encode()))
+
+        def dic(action, generation, **params):
+            self.assertEqual(generation, cfg["dic"])
+            if action == "browse":
+                return [{"groupName": "Fixture", "torrents": [{"torrentId": 23, "format": "FLAC"}]}]
+            self.assertEqual((action, params), ("select", {"id": "23"}))
+            return sample(b"dic.flac")
+
+        with (patch.multiple(catalog, sites=lambda: cfg, searches=search, queue=jobs),
+              patch("feeds.cache", feeds.FeedCache()), patch("feeds.fetch", side_effect=feed),
+              patch("dic_client.request", side_effect=dic),
+              patch("options.build_opener") as opener,
+              patch("transfer.os.statvfs", return_value=Mock(f_bavail=2**36, f_frsize=1)),
+              patch("transfer.os.path.lexists", return_value=False),
+              patch("transfer.library.verify"),
+              patch("transfer.library.indexed", side_effect=lambda files: [{"id": files[0][0]}])):
+            opener.return_value.open.side_effect = metadata
+            code, result = self.call("search?q=Fixture")
+            self.assertEqual(code, 200)
+            self.assertEqual(result["site_errors"], {})
+            self.assertEqual({row["site_id"] for row in result["results"]}, set(cfg))
+            self.assertNotIn("passkey", str(result))
+            self.assertNotIn("session", str(result))
+            opener.return_value.open.assert_not_called()
+            client.add.assert_not_called()
+            for row in result["results"]:
+                payload = json.dumps({"selection_id": row["selection_id"]}).encode()
+                self.assertEqual(self.call("cola/select", payload, confirm=False)[0], 403)
+                code, job = self.call("cola/select", payload)
+                self.assertEqual((code, job["name"]), (202, row["site_id"]+".flac"))
+            self.assertEqual(client.add.call_count, 3)
+            client.get.return_value = [
+                dict(hash=transfer.parse(call.args[0])["hash"], save_path=jobs.root,
+                     progress=1, state="stalledUP") for call in client.add.call_args_list]
+            jobs.refresh()
+            code, ready = self.call("cola/jobs")
+            self.assertEqual(code, 200)
+            self.assertEqual({j["tracks"][0]["id"] for j in ready if j["state"] == "ready"},
+                             {site+".flac" for site in cfg})
+
     def test_import_and_unavailable_source(self):
         self.assertEqual(self.call("cola/import", sample(), mime="application/x-bittorrent")[0], 202)
         with patch.object(catalog, "queue", None):
