@@ -56,6 +56,7 @@ import com.colamusic.feature.settings.SettingsScreen
 import com.colamusic.ui.LanguagePickerScreen
 import com.colamusic.ui.MiniPlayerBar
 import com.colamusic.ui.ThemePickerScreen
+import com.colamusic.core.network.bridge.TorrentHandoffBatch
 import com.colamusic.update.UpdateDialog
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.drop
@@ -85,6 +86,7 @@ object Routes {
 fun ColaNavGraph(
     nav: NavHostController,
     openNowPlayingFlow: StateFlow<Int>? = null,
+    pendingTorrentHandoff: StateFlow<TorrentHandoffBatch?>? = null,
 ) {
     val gate: SessionGateViewModel = hiltViewModel()
     val isLoggedIn by gate.isLoggedIn.collectAsStateWithLifecycle()
@@ -96,6 +98,22 @@ fun ColaNavGraph(
             openNowPlayingFlow.drop(1).collect {
                 val current = nav.currentBackStackEntry?.destination?.route
                 if (current != Routes.NowPlaying) nav.navigate(Routes.NowPlaying)
+            }
+        }
+    }
+
+    if (pendingTorrentHandoff != null) {
+        LaunchedEffect(pendingTorrentHandoff, isLoggedIn) {
+            if (!isLoggedIn) return@LaunchedEffect
+            pendingTorrentHandoff.collect { batch ->
+                if (batch != null) {
+                    val current = nav.currentBackStackEntry?.destination?.route
+                    if (current != Routes.Search) {
+                        nav.navigate(Routes.Search) {
+                            launchSingleTop = true
+                        }
+                    }
+                }
             }
         }
     }

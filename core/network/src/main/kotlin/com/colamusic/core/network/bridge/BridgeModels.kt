@@ -10,8 +10,23 @@ data class BridgeSiteStatus(
     val enabled: Boolean = false,
     val ok: Boolean = false,
     val message: String = "",
+    val mode: String? = null,
+    @SerialName("phone_only") val phoneOnly: Boolean = false,
     @SerialName("fl_tokens") val flTokens: Int? = null,
-)
+) {
+    /**
+     * True when this site is reported as phone-browser-only backup (explicit `phone_only`/`mode`,
+     * or `id == "dic"` with `enabled == false`). When DIC is enabled on the NAS (`enabled == true`
+     * without an explicit phone-only flag), normal `enabled`/`ok`/`message` semantics apply.
+     */
+    val isPhoneOnly: Boolean
+        get() = phoneOnly ||
+            mode.equals("phone_only", ignoreCase = true) ||
+            mode.equals("phone-only", ignoreCase = true) ||
+            mode.equals("browser_only", ignoreCase = true) ||
+            mode.equals("manual", ignoreCase = true) ||
+            (id.equals("dic", ignoreCase = true) && !enabled)
+}
 
 @Serializable
 data class BridgeStatusResponse(
@@ -60,6 +75,15 @@ data class PtTorrentCandidate(
     @SerialName("selection_id") val selectionId: String? = null,
 ) {
     val uniqueKey: String get() = "$siteId:$torrentId"
+
+    /** Stable identity for a release across backend restarts when ephemeral `selection_id` tokens expire. */
+    val stableReleaseKey: String
+        get() {
+            val site = siteId.trim().lowercase()
+            val tid = torrentId.trim()
+            if (tid.isNotEmpty()) return "$site:$tid"
+            return "$site:${title.trim().lowercase()}:${qualityBadge.trim().lowercase()}:$sizeBytes"
+        }
 }
 
 @Serializable

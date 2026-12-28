@@ -480,4 +480,100 @@ class BridgeModelsAndConfigTest {
         val limitFail = TorrentFileReader.readBounded(ByteArrayInputStream(tooBig)) as Outcome.Failure
         assertTrue((limitFail.message ?: "").contains("4 MiB"))
     }
+
+    @Test
+    fun parsesFourSitesIncludingDicDisabledPhoneBackupAndDicNasEnabledNormalStatus() {
+        val statusJson = """
+            {
+              "ok": true,
+              "version": "cola-bridge-2.1",
+              "manual_import": true,
+              "selected_download": true,
+              "sites": [
+                {"id": "mteam", "name": "M-Team", "enabled": true, "ok": true, "message": "ok"},
+                {"id": "1ptba", "name": "1PTBA", "enabled": true, "ok": true, "message": "ok"},
+                {"id": "52pt", "name": "52PT", "enabled": true, "ok": true, "message": "ok"},
+                {"id": "dic", "name": "DIC Music", "enabled": false, "ok": false, "message": ""}
+              ]
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString<BridgeStatusResponse>(statusJson)
+        assertEquals(4, parsed.sites.size)
+        assertFalse(parsed.sites[0].isPhoneOnly)
+        assertFalse(parsed.sites[1].isPhoneOnly)
+        assertFalse(parsed.sites[2].isPhoneOnly)
+        // id=="dic" && enabled==false -> friendly phone-only backup (no red error)
+        assertTrue(parsed.sites[3].isPhoneOnly)
+
+        // When NAS later enables its own authorized DIC session (enabled==true), normal ok/message applies
+        val nasDicEnabledOk = BridgeSiteStatus(id = "dic", name = "DIC Music", enabled = true, ok = true, message = "已连接")
+        assertFalse(nasDicEnabledOk.isPhoneOnly)
+        val nasDicEnabledExpired = BridgeSiteStatus(id = "dic", name = "DIC Music", enabled = true, ok = false, message = "会话已过期")
+        assertFalse(nasDicEnabledExpired.isPhoneOnly)
+
+        // Concise non-duplicative Bridge error formatting
+        assertEquals("Selection expired", BridgeClient.formatBridgeError(410, "Selection expired"))
+        assertEquals("认证失败：invalid key", BridgeClient.formatBridgeError(401, "invalid key"))
+        assertEquals("认证失败：已过期", BridgeClient.formatBridgeError(401, "认证失败：已过期"))
+        assertTrue(BridgeClient.formatBridgeError(410, null).contains("过期"))
+    }
+
+    @Test
+    fun torrentIntentValidatorEnforcesStrictMimeContentSchemeReadGrantAndBlocksPrivateSources() {
+        // Strict MIME matching only application/x-bittorrent
+        assertTrue(TorrentIntentValidator.isSupportedMimeType("application/x-bittorrent"))
+        assertTrue(TorrentIntentValidator.isSupportedMimeType("APPLICATION/X-BITTORRENT; charset=utf-8"))
+        assertFalse(TorrentIntentValidator.isSupportedMimeType("*/*"))
+        assertFalse(TorrentIntentValidator.isSupportedMimeType("application/octet-stream"))
+        assertFalse(TorrentIntentValidator.isSupportedMimeType("text/plain"))
+        assertFalse(TorrentIntentValidator.isSupportedMimeType(null))
+
+        // Valid external content:// document with temporary read grant
+        assertNull(
+            TorrentIntentValidator.validateUriParts(
+                scheme = "content",
+                authority = "com.android.providers.downloads.documents",
+                path = "/document/123",
+                ownPackageName = "com.colamusic.debug",
+                hasReadGrant = true,
+            ),
+        )
+
+        // Rejects non-content schemes (file://, https://)
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("file", "", "/sdcard/a.torrent", "com.colamusic.debug", true) != null,
+        )
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("https", "dicmusic.com", "/dl.torrent", "com.colamusic.debug", true) != null,
+        )
+
+        // Rejects own/self authorities & sensitive system providers
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("content", "com.colamusic.debug.fileprovider", "/a", "com.colamusic.debug", true) != null,
+        )
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("content", "com.colamusic.fileprovider", "/a", "com.colamusic.debug", true) != null,
+        )
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("content", "com.android.contacts", "/raw", "com.colamusic.debug", true) != null,
+        )
+
+        // Rejects path traversal and missing temporary read grant
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("content", "com.android.providers.downloads.documents", "/../secret", "com.colamusic.debug", true) != null,
+        )
+        assertTrue(
+            TorrentIntentValidator.validateUriParts("content", "com.android.providers.downloads.documents", "/document/123", "com.colamusic.debug", false) != null,
+        )
+
+        // Single-consumer inbox prevents replay after consume
+        val inbox = TorrentHandoffInbox()
+        val f = StagedTorrentFile("a.torrent", 10L, "d4:name1:ae".toByteArray())
+        assertFalse(f.toString().contains("d4:name"))
+        inbox.publish(listOf(f), emptyList())
+        val first = inbox.pending.value!!
+        assertEquals(1, first.files.size)
+        inbox.consume(first.id)
+        assertNull(inbox.pending.value)
+    }
 }

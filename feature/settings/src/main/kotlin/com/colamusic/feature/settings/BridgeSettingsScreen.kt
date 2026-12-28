@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -395,34 +396,42 @@ private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
                 }
             }
 
-            // 2. Site authorization state — displayed separately from Bridge connectivity
+            // 2. Site status — show all four providers cleanly including friendly phone-only DIC Music
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             Text(
-                "站点授权状态（独立于 Bridge 连接与 Navidrome 登录）",
+                "音源站点状态（独立于连接状态与曲库登录）",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary,
             )
-            if (status.sites.isEmpty()) {
-                Text(
-                    "当前未返回已配置的 PT 站点。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                status.sites.forEach { site ->
-                    StatusRow(
-                        label = site.name,
-                        ok = site.enabled && site.ok,
-                        muted = !site.enabled,
-                        detail = site.message.ifBlank {
-                            when {
-                                !site.enabled -> "未启用"
-                                site.ok -> "授权正常"
-                                else -> "未授权或缺少站点凭据"
-                            }
-                        },
+            val displaySites = remember(status.sites) {
+                val hasDic = status.sites.any { it.id.equals("dic", ignoreCase = true) }
+                if (hasDic) {
+                    status.sites
+                } else {
+                    status.sites + com.colamusic.core.network.bridge.BridgeSiteStatus(
+                        id = "dic",
+                        name = "DIC Music",
+                        enabled = false,
+                        ok = false,
+                        message = "待登录 · 可在服务端浏览器登录，或通过搜索页「更多选项」导入已授权文件",
                     )
                 }
+            }
+            displaySites.forEach { site ->
+                val isNeutralBrowser = site.isPhoneOnly
+                StatusRow(
+                    label = site.name,
+                    ok = if (isNeutralBrowser) true else (site.enabled && site.ok),
+                    muted = !isNeutralBrowser && !site.enabled,
+                    neutralBrowser = isNeutralBrowser,
+                    detail = when {
+                        site.message.isNotBlank() -> site.message
+                        isNeutralBrowser -> "待在服务端浏览器中登录，或通过搜索页「更多选项」备用导入"
+                        !site.enabled -> "未启用"
+                        site.ok -> "正常"
+                        else -> "未授权或暂不可用"
+                    },
+                )
             }
         }
     }
@@ -434,15 +443,21 @@ private fun StatusRow(
     ok: Boolean,
     detail: String,
     muted: Boolean = false,
+    neutralBrowser: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            imageVector = if (ok) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+            imageVector = when {
+                neutralBrowser -> Icons.Default.OpenInBrowser
+                ok -> Icons.Default.CheckCircle
+                else -> Icons.Default.ErrorOutline
+            },
             contentDescription = null,
             tint = when {
+                neutralBrowser -> MaterialTheme.colorScheme.secondary
                 ok -> MaterialTheme.colorScheme.primary
                 muted -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                 else -> MaterialTheme.colorScheme.error
