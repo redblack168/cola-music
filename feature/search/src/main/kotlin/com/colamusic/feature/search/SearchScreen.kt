@@ -526,7 +526,7 @@ fun SearchScreen(
             }
 
             // No-match state: clearly shows BOTH Refresh (for newly added owned files) AND explicit PT 搜索
-            if (state.query.isNotBlank() && state.searched && !state.busy && !hasAnyLibraryResult && state.searchError == null) {
+            if (state.isConfirmedEmpty) {
                 item(key = "no-results-local") {
                     EmptyStateView(
                         icon = Icons.Default.SearchOff,
@@ -645,14 +645,41 @@ private fun PtMetadataSectionCard(
                         }
                     }
                 }
-                state.ptSearched && state.ptResults.isEmpty() -> {
-                    val detail = if (state.ptSiteErrors.isNotEmpty()) {
-                        "未找到匹配元数据。站点返回异常：" + state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" }
-                    } else {
-                        "未找到「${state.query}」的 PT 元数据记录，可尝试改用「歌手 专辑名」重新搜索。"
-                    }
+                state.isPtAllProvidersFailed -> {
+                    val detail = "PT 站点查询失败（并非确认无结果）：" +
+                        state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" }
                     Text(
                         detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = onRetry, shape = RoundedCornerShape(10.dp)) {
+                            Text("重试")
+                        }
+                        OutlinedButton(onClick = onOpenBridgeSettings, shape = RoundedCornerShape(10.dp)) {
+                            Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("检查设置")
+                        }
+                    }
+                }
+                state.isPtConfirmedEmpty -> {
+                    Text(
+                        "未找到「${state.query}」的 PT 元数据记录，可尝试改用「歌手 专辑名」重新搜索。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                state.hasPartialPtFailure -> {
+                    Text(
+                        "部分站点查询失败（其余站点结果已展示）：" +
+                            state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        "仅展示 PT 站返回的音频元数据，不会触发任何下载操作。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -17,10 +17,11 @@ interface CachedAlbumDao {
 
     @Query("""
         SELECT * FROM cached_albums
-        WHERE nameNormalized LIKE '%' || :q || '%' OR artistNormalized LIKE '%' || :q || '%'
+        WHERE nameNormalized LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+           OR artistNormalized LIKE '%' || :escapedQuery || '%' ESCAPE '\'
         ORDER BY updatedAtMs DESC LIMIT 50
     """)
-    suspend fun searchNormalized(q: String): List<CachedAlbumEntity>
+    suspend fun searchNormalized(escapedQuery: String): List<CachedAlbumEntity>
 
     @Query("SELECT COUNT(*) FROM cached_albums")
     suspend fun count(): Int

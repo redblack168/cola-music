@@ -11,21 +11,39 @@ package com.colamusic.core.database.search
  *     stripped.
  */
 object FtsQuery {
-    private val STRIPPED = Regex("""["'()\-\*:\^+\[\]{}?~!]""")
+    private val WHITESPACE = Regex("""\s+""")
+    private val STRIPPED = Regex("""["'()\-\*:\^+\[\]{}?~!\\/;\|<>=]""")
     private val FTS_OPERATORS = setOf("AND", "OR", "NOT", "NEAR")
 
     fun build(normalized: String): String {
         if (normalized.isBlank()) return ""
         return normalized.trim()
-            .split(Regex("""\s+"""))
+            .split(WHITESPACE)
             .asSequence()
-            .map { it.replace(STRIPPED, "") }
-            .filter { it.isNotBlank() }
-            .map { tok ->
-                // FTS4 treats uppercase AND/OR/NOT/NEAR as query operators; lowercasing avoids malformed MATCH syntax.
-                val safe = if (tok in FTS_OPERATORS || tok.startsWith("NEAR/")) tok.lowercase() else tok
-                "$safe*"
+            .map { rawTok ->
+                val rawUpper = rawTok.uppercase()
+                val cleaned = rawTok.replace(STRIPPED, "")
+                if (cleaned.isBlank()) "" else {
+                    val upper = cleaned.uppercase()
+                    val isOp = upper in FTS_OPERATORS || rawUpper.startsWith("NEAR/")
+                    val safe = if (isOp) cleaned.lowercase() else cleaned
+                    "$safe*"
+                }
             }
+            .filter { it.isNotBlank() }
             .joinToString(" ")
+    }
+
+    /**
+     * Escapes SQLite LIKE pattern metacharacters (`\`, `%`, `_`) for use with `ESCAPE '\'`.
+     */
+    fun escapeLike(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val sb = StringBuilder(raw.length + 4)
+        for (c in raw) {
+            if (c == '\\' || c == '%' || c == '_') sb.append('\\')
+            sb.append(c)
+        }
+        return sb.toString()
     }
 }

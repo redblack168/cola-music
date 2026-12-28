@@ -2,6 +2,7 @@ package com.colamusic.feature.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.colamusic.core.download.DownloadPreferences
 import com.colamusic.core.lyrics.LyricsPreferences
 import com.colamusic.core.model.QualityPolicy
 import com.colamusic.core.network.ActiveServerPreferences
@@ -33,6 +34,7 @@ class SettingsViewModel @Inject constructor(
     bridgeConfigStore: BridgeConfigStore,
     private val repo: MusicServerRepository,
     private val prefs: PlayerPreferences,
+    private val downloadPrefs: DownloadPreferences,
     private val lyricsPrefs: LyricsPreferences,
     private val lyricNotifPrefs: LyricNotificationPreferences,
 ) : ViewModel() {
@@ -43,7 +45,7 @@ class SettingsViewModel @Inject constructor(
     init {
         prefs.policy.onEach { p -> _state.update { it.copy(policy = p) } }.launchIn(viewModelScope)
         prefs.allowMobileOriginal.onEach { v -> _state.update { it.copy(allowMobileOriginal = v) } }.launchIn(viewModelScope)
-        prefs.wifiOnlyCache.onEach { v -> _state.update { it.copy(wifiOnlyCache = v) } }.launchIn(viewModelScope)
+        downloadPrefs.wifiOnly.onEach { v -> _state.update { it.copy(wifiOnlyCache = v) } }.launchIn(viewModelScope)
         lyricsPrefs.navidromeEnabled.onEach { v -> _state.update { it.copy(lyricsNavidrome = v) } }.launchIn(viewModelScope)
         lyricsPrefs.lrclibEnabled.onEach { v -> _state.update { it.copy(lyricsLrclib = v) } }.launchIn(viewModelScope)
         lyricsPrefs.neteaseEnabled.onEach { v -> _state.update { it.copy(lyricsNetease = v) } }.launchIn(viewModelScope)
@@ -83,7 +85,7 @@ class SettingsViewModel @Inject constructor(
 
     fun setPolicy(p: QualityPolicy) = viewModelScope.launch { prefs.setPolicy(p) }
     fun setAllowMobileOriginal(v: Boolean) = viewModelScope.launch { prefs.setAllowMobileOriginal(v) }
-    fun setWifiOnlyCache(v: Boolean) = viewModelScope.launch { prefs.setWifiOnlyCache(v) }
+    fun setWifiOnlyCache(v: Boolean) = viewModelScope.launch { downloadPrefs.setWifiOnly(v) }
 
     fun setNavidromeLyrics(v: Boolean) = viewModelScope.launch { lyricsPrefs.setNavidromeEnabled(v) }
     fun setLrclibLyrics(v: Boolean) = viewModelScope.launch { lyricsPrefs.setLrclibEnabled(v) }

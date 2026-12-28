@@ -114,6 +114,8 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.colamusic.core.lyrics.LyricsCandidateView
 import com.colamusic.core.model.Lyrics
+import com.colamusic.core.model.PlaybackQualityState
+import com.colamusic.core.model.QualityPolicy
 import com.colamusic.core.model.Song
 import com.colamusic.core.model.StreamKind
 import com.colamusic.core.ui.ColaFormatters
@@ -136,6 +138,7 @@ fun NowPlayingScreen(
 ) {
     val song by vm.song.collectAsStateWithLifecycle()
     val kind by vm.streamKind.collectAsStateWithLifecycle()
+    val quality by vm.playbackQuality.collectAsStateWithLifecycle()
     val isPlaying by vm.isPlaying.collectAsStateWithLifecycle()
     val lyrics by vm.lyrics.collectAsStateWithLifecycle()
     val starred by vm.starred.collectAsStateWithLifecycle()
@@ -200,6 +203,7 @@ fun NowPlayingScreen(
         StreamQualityDialog(
             song = song,
             kind = kind,
+            quality = quality,
             onDismiss = { qualityDialogOpen = false },
         )
     }
@@ -272,8 +276,8 @@ fun NowPlayingScreen(
                 }
                 QualityPill(
                     kind = kind,
-                    suffix = song?.suffix,
-                    bitRate = song?.bitRate,
+                    quality = quality,
+                    song = song,
                     onClick = { qualityDialogOpen = true },
                 )
             }
@@ -1008,26 +1012,41 @@ private fun LyricLineRow(
 @Composable
 private fun QualityPill(
     kind: StreamKind,
-    suffix: String?,
-    bitRate: Int?,
+    quality: PlaybackQualityState,
+    song: Song?,
     onClick: () -> Unit,
 ) {
+    val observed = quality.observed
+    val warnLossy = quality.losslessDowngradeWarning
     val label = buildString {
+        if (warnLossy) append("⚠ ")
         append(kind.badge)
-        suffix?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it.uppercase()) }
-        bitRate?.takeIf { it > 0 }?.let { append(" · ${it}k") }
+        when {
+            observed?.formatLabel != null -> {
+                append(" · ").append(observed.formatLabel)
+                val obsKbps = observed.bitrateBps?.takeIf { it > 0 }?.div(1000)
+                if (obsKbps != null && obsKbps > 0) append(" · ${obsKbps}k")
+            }
+            kind == StreamKind.Transcoded -> {
+                quality.requestedMaxBitRateKbps?.takeIf { it > 0 }?.let { append(" · ≤${it}k") }
+            }
+            else -> {
+                song?.suffix?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it.uppercase()) }
+                song?.bitRate?.takeIf { it > 0 }?.let { append(" · ${it}k") }
+            }
+        }
     }
-    val bg = when (kind) {
-        StreamKind.Original -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
-        StreamKind.Downloaded -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
-        StreamKind.Transcoded -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.78f)
-        StreamKind.Unknown -> MaterialTheme.colorScheme.surfaceContainerHigh
+    val bg = when {
+        warnLossy || kind == StreamKind.Transcoded -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.78f)
+        kind == StreamKind.Original -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+        kind == StreamKind.Downloaded -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
-    val fg = when (kind) {
-        StreamKind.Original -> MaterialTheme.colorScheme.onPrimaryContainer
-        StreamKind.Downloaded -> MaterialTheme.colorScheme.onSecondaryContainer
-        StreamKind.Transcoded -> MaterialTheme.colorScheme.onErrorContainer
-        StreamKind.Unknown -> MaterialTheme.colorScheme.onSurfaceVariant
+    val fg = when {
+        warnLossy || kind == StreamKind.Transcoded -> MaterialTheme.colorScheme.onErrorContainer
+        kind == StreamKind.Original -> MaterialTheme.colorScheme.onPrimaryContainer
+        kind == StreamKind.Downloaded -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Surface(
         onClick = onClick,
@@ -1049,16 +1068,98 @@ private fun QualityPill(
 private fun StreamQualityDialog(
     song: Song?,
     kind: StreamKind,
+    quality: PlaybackQualityState,
     onDismiss: () -> Unit,
 ) {
+    val observed = quality.observed
+    val policyLabel = when (quality.requestedPolicy) {
+        QualityPolicy.Original -> "原始音质"
+        QualityPolicy.LosslessPreferred -> "无损优先"
+        QualityPolicy.MobileSmart -> "移动网络智能"
+    }
+    val requestModeLabel = when (quality.streamKind) {
+        StreamKind.Downloaded -> "本地离线文件"
+        StreamKind.Original -> if (quality.requestedFormat == "raw") "原始直推 (format=raw)" else "原始直推"
+        StreamKind.Transcoded -> quality.requestedMaxBitRateKbps?.let { "请求转码上限 (≤${it} kbps)" } ?: "请求服务器转码"
+        StreamKind.Unknown -> "未知"
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("音频规格") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                QualityDetailLine("传输模式", kind.badge)
+                if (quality.losslessDowngradeWarning) {
+                    val warnText = if (quality.isConfirmedLossy) {
+                        "已开启「无损优先」，但 Media3 实测解码输入为有损音频流（服务器转码或曲库源文件为有损）。"
+                    } else {
+                        "已开启「无损优先」，但当前请求带有转码码率上限（实际编码以解码器上报为准）。"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                    ) {
+                        Text(
+                            warnText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+
+                Text(
+                    "请求策略",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                QualityDetailLine("音质策略", policyLabel)
+                QualityDetailLine("请求方式", requestModeLabel)
+                if (kind != quality.streamKind) {
+                    QualityDetailLine("当前判定", kind.badge)
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                Text(
+                    "Media3 解码输入（非系统/DAC 输出）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (observed == null) {
+                    Text(
+                        "等待解码器上报实际音频轨…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    observed.formatLabel?.let { QualityDetailLine("编码格式", it) }
+                    observed.sampleMimeType?.let { QualityDetailLine("MIME", it) }
+                    observed.sampleRateHz?.let {
+                        QualityDetailLine("采样率", "${"%.1f".format(it / 1000.0)} kHz")
+                    }
+                    observed.bitDepth?.let { QualityDetailLine("位深", "$it-bit") }
+                    observed.channelCount?.let {
+                        QualityDetailLine("声道", if (it == 2) "立体声 (2ch)" else "${it}ch")
+                    }
+                    observed.bitrateBps?.takeIf { it > 0 }?.let {
+                        QualityDetailLine("实测码率", "${it / 1000} kbps")
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                Text(
+                    "曲库标签元数据",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
                 song?.suffix?.takeIf { it.isNotBlank() }?.let {
                     QualityDetailLine("封装格式", it.uppercase())
+                }
+                song?.contentType?.takeIf { it.isNotBlank() }?.let {
+                    QualityDetailLine("内容类型", it)
                 }
                 song?.sampleRate?.takeIf { it > 0 }?.let {
                     QualityDetailLine("采样率", "${"%.1f".format(it / 1000.0)} kHz")

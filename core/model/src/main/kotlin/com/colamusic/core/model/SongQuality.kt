@@ -35,7 +35,24 @@ data class RankedSongGroup(
 object SongQualityRanker {
 
     private val DSD_SUFFIXES = setOf("dsf", "dff", "dsd")
+    /** Formats lacking bundled decoders in stock Android Media3 ExoPlayer (no FFmpeg/DSD extension). */
+    private val UNSUPPORTED_NATIVE_SUFFIXES = setOf("dsf", "dff", "dsd", "ape", "alac", "aif", "aiff")
     private val PUNCT_WS_REGEX = Regex("[\\p{Punct}\\s·•—–-]+")
+    private val VERSION_LIVE_REGEX = Regex("""(\blive\b|现场|現場|演唱会|演唱會)""")
+    private val VERSION_INSTRUMENTAL_REGEX = Regex("""(\binstrumental\b|\bkaraoke\b|伴奏|纯音乐|純音樂|卡拉ok)""")
+    private val VERSION_ACOUSTIC_REGEX = Regex("""(\bacoustic\b|\bunplugged\b|不插电|不插電|木吉他)""")
+    private val VERSION_DEMO_REGEX = Regex("""(\bdemo\b|小样|小樣)""")
+    private val VERSION_REMIX_REGEX = Regex("""(\bremix\b|混音)""")
+
+    fun isNativelyCompatible(song: Song): Boolean {
+        val ext = song.suffix?.lowercase(Locale.ROOT)
+        if (ext != null && ext in UNSUPPORTED_NATIVE_SUFFIXES) return false
+        val ct = song.contentType?.lowercase(Locale.ROOT)
+        if (ct != null && (ct.contains("dsd") || ct.contains("alac") || ct.contains("ape") || ct.contains("aiff"))) {
+            return false
+        }
+        return true
+    }
 
     fun tierOf(song: Song): AudioQualityTier {
         val ext = song.suffix?.lowercase(Locale.ROOT)
@@ -61,15 +78,21 @@ object SongQualityRanker {
         }
     }
 
+    /**
+     * Ranks tracks for playback selection. Playable lossless formats (FLAC/WAV) keep full
+     * top priority and are preferred over unsupported native formats (DSF/DFF/APE/ALAC/AIFF)
+     * when duplicates exist, without downranking FLAC below lossy codecs.
+     */
     fun score(song: Song): Long {
         val tier = tierOf(song)
+        val compatible = isNativelyCompatible(song)
         val ext = song.suffix?.lowercase(Locale.ROOT).orEmpty()
         val formatBonus = when (ext) {
-            "dsf" -> 600_000L
-            "dff" -> 500_000L
-            "flac" -> 500_000L
-            "alac" -> 450_000L
-            "wav" -> 400_000L
+            "flac" -> 600_000L
+            "wav" -> 500_000L
+            "dsf" -> 450_000L
+            "dff" -> 420_000L
+            "alac" -> 400_000L
             "aiff", "aif" -> 380_000L
             "ape" -> 300_000L
             "opus" -> 220_000L
@@ -78,13 +101,28 @@ object SongQualityRanker {
             "mp3" -> 150_000L
             else -> 0L
         }
+        // Compatible lossless (FLAC/WAV) always outranks unsupported lossless/DSD formats,
+        // while unsupported lossless still ranks above lossy codecs when no compatible lossless exists.
+        val effectiveTierRank = when {
+            tier.rank >= AudioQualityTier.LOSSLESS.rank && compatible -> when (tier) {
+                AudioQualityTier.HI_RES -> 600
+                AudioQualityTier.LOSSLESS -> 500
+                else -> 500
+            }
+            tier.rank >= AudioQualityTier.LOSSLESS.rank -> when (tier) {
+                AudioQualityTier.DSD -> 420
+                AudioQualityTier.HI_RES -> 380
+                else -> 340
+            }
+            else -> tier.rank
+        }
         val depthScore = (song.bitDepth ?: if (tier.rank >= AudioQualityTier.LOSSLESS.rank) 16 else 0)
             .coerceIn(0, 64) * 50_000L
         val rateScore = (song.sampleRate ?: 0).coerceIn(0, 3_000_000) / 10L
         val bitRateScore = (song.bitRate ?: 0).coerceIn(0, 20_000) * 10L
         val sizeTieBreaker = (song.size ?: 0L).coerceIn(0L, 500_000_000L) / 1_000_000L
 
-        return tier.rank * 10_000_000L + formatBonus + depthScore + rateScore + bitRateScore + sizeTieBreaker
+        return effectiveTierRank * 10_000_000L + formatBonus + depthScore + rateScore + bitRateScore + sizeTieBreaker
     }
 
     fun badge(song: Song): String {
@@ -119,11 +157,10 @@ object SongQualityRanker {
 
     /**
      * Groups duplicate versions of the same track while preserving first-seen relevance order,
-     * picking the highest-quality file as [RankedSongGroup.best].
+     * picking the highest-quality compatible file as [RankedSongGroup.best].
      *
-     * Callers may supply [normalizePart] (e.g. OpenCC Traditional→Simplified + NFKC) so
-     * duplicate copies across multiple Navidrome music folders collapse cleanly even when
-     * tags differ in Chinese script or punctuation.
+     * Distinct performance versions (studio, live, instrumental, acoustic, demo, remix) are
+     * preserved as separate groups even if [normalizePart] strips noise words.
      */
     fun groupAndRank(
         songs: List<Song>,
@@ -150,15 +187,28 @@ object SongQualityRanker {
         }
     }
 
+    internal fun versionQualifier(rawTitle: String): String {
+        val lowered = java.text.Normalizer.normalize(rawTitle, java.text.Normalizer.Form.NFKC)
+            .lowercase(Locale.ROOT)
+        val tags = ArrayList<String>(4)
+        if (VERSION_LIVE_REGEX.containsMatchIn(lowered)) tags += "live"
+        if (VERSION_INSTRUMENTAL_REGEX.containsMatchIn(lowered)) tags += "inst"
+        if (VERSION_ACOUSTIC_REGEX.containsMatchIn(lowered)) tags += "acoustic"
+        if (VERSION_DEMO_REGEX.containsMatchIn(lowered)) tags += "demo"
+        if (VERSION_REMIX_REGEX.containsMatchIn(lowered)) tags += "remix"
+        return if (tags.isEmpty()) "studio" else tags.joinToString("+")
+    }
+
     private fun dedupKey(song: Song, normalizePart: (String) -> String): String {
+        val version = versionQualifier(song.title)
         val normTitle = normalizeKeyPart(normalizePart(song.title))
         val normArtist = normalizeKeyPart(normalizePart(song.artist.orEmpty()))
         // If artist is missing, include a 5-second duration bucket so distinct songs with
         // the same title aren't collapsed together accidentally.
         return if (normArtist.isNotEmpty()) {
-            "$normTitle|$normArtist"
+            "$normTitle|$normArtist|$version"
         } else {
-            "$normTitle|d${song.duration / 5}"
+            "$normTitle|d${song.duration / 5}|$version"
         }
     }
 

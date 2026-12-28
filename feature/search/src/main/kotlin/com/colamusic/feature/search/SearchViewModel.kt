@@ -109,61 +109,16 @@ class SearchViewModel @Inject constructor(
 
     fun updateQuery(raw: String) {
         val token = searchTokenGen.incrementAndGet()
-        localSearchJob?.cancel()
-        remoteSearchJob?.cancel()
-        ptSearchJob?.cancel()
+        cancelActiveSearches()
 
         if (raw.isBlank()) {
-            _state.update {
-                it.copy(
-                    query = raw,
-                    localBusy = false,
-                    remoteBusy = false,
-                    searched = false,
-                    searchError = null,
-                    suggestedAlternateQuery = null,
-                    localAlbums = emptyList(),
-                    remoteResult = SearchResult.Empty,
-                    result = SearchResult.Empty,
-                    rankedSongs = emptyList(),
-                    ptPanelOpen = false,
-                    ptBusy = false,
-                    ptSearched = false,
-                    ptResults = emptyList(),
-                    ptRecommended = null,
-                    ptResolvedAlbums = emptyList(),
-                    ptSiteErrors = emptyMap(),
-                    ptError = null,
-                    actionBanner = null,
-                )
-            }
+            _state.update { resetState(it, query = raw, localBusy = false, remoteBusy = false) }
             return
         }
 
-        _state.update {
-            it.copy(
-                query = raw,
-                localBusy = true,
-                remoteBusy = true,
-                searched = false,
-                searchError = null,
-                suggestedAlternateQuery = null,
-                localAlbums = emptyList(),
-                remoteResult = SearchResult.Empty,
-                result = SearchResult.Empty,
-                rankedSongs = emptyList(),
-                ptPanelOpen = false,
-                ptBusy = false,
-                ptSearched = false,
-                ptResults = emptyList(),
-                ptRecommended = null,
-                ptResolvedAlbums = emptyList(),
-                ptSiteErrors = emptyMap(),
-                ptError = null,
-                actionBanner = null,
-            )
-        }
-        launchProgressiveSearch(raw, token, immediateRemote = false)
+        val scopedFolder = repo.selectedMusicFolderId.value != null
+        _state.update { resetState(it, query = raw, localBusy = !scopedFolder, remoteBusy = true) }
+        launchProgressiveSearch(raw, token, immediateLocal = false, immediateRemote = false, scopedFolder = scopedFolder)
     }
 
     /**
@@ -173,32 +128,10 @@ class SearchViewModel @Inject constructor(
     fun applySuggestedQuery(suggested: String) {
         if (suggested.isBlank()) return
         val token = searchTokenGen.incrementAndGet()
-        localSearchJob?.cancel()
-        remoteSearchJob?.cancel()
-        ptSearchJob?.cancel()
-        _state.update {
-            it.copy(
-                query = suggested,
-                localBusy = true,
-                remoteBusy = true,
-                searched = false,
-                searchError = null,
-                suggestedAlternateQuery = null,
-                localAlbums = emptyList(),
-                remoteResult = SearchResult.Empty,
-                result = SearchResult.Empty,
-                rankedSongs = emptyList(),
-                ptPanelOpen = false,
-                ptBusy = false,
-                ptSearched = false,
-                ptResults = emptyList(),
-                ptRecommended = null,
-                ptResolvedAlbums = emptyList(),
-                ptSiteErrors = emptyMap(),
-                ptError = null,
-            )
-        }
-        launchProgressiveSearch(suggested, token, immediateRemote = true)
+        cancelActiveSearches()
+        val scopedFolder = repo.selectedMusicFolderId.value != null
+        _state.update { resetState(it, query = suggested, localBusy = !scopedFolder, remoteBusy = true) }
+        launchProgressiveSearch(suggested, token, immediateLocal = true, immediateRemote = true, scopedFolder = scopedFolder)
     }
 
     /**
@@ -338,109 +271,144 @@ class SearchViewModel @Inject constructor(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return
         val token = searchTokenGen.incrementAndGet()
-        localSearchJob?.cancel()
-        remoteSearchJob?.cancel()
-        ptSearchJob?.cancel()
-        _state.update {
-            it.copy(
-                query = trimmed,
-                localBusy = true,
-                remoteBusy = true,
-                searched = false,
-                searchError = null,
-                suggestedAlternateQuery = null,
-                localAlbums = emptyList(),
-                remoteResult = SearchResult.Empty,
-                result = SearchResult.Empty,
-                rankedSongs = emptyList(),
-                ptPanelOpen = false,
-                ptBusy = false,
-                ptSearched = false,
-                ptResults = emptyList(),
-                ptRecommended = null,
-                ptResolvedAlbums = emptyList(),
-                ptSiteErrors = emptyMap(),
-                ptError = null,
-                actionBanner = null,
-            )
-        }
-        launchProgressiveSearch(trimmed, token, immediateRemote = true)
+        cancelActiveSearches()
+        val scopedFolder = repo.selectedMusicFolderId.value != null
+        _state.update { resetState(it, query = trimmed, localBusy = !scopedFolder, remoteBusy = true) }
+        launchProgressiveSearch(trimmed, token, immediateLocal = true, immediateRemote = true, scopedFolder = scopedFolder)
     }
 
     fun clearRecent() = viewModelScope.launch { history.clear() }
     fun removeRecent(query: String) = viewModelScope.launch { history.remove(query) }
 
-    private fun runSearch(raw: String, immediateRemote: Boolean) {
-        val token = searchTokenGen.incrementAndGet()
+    private fun cancelActiveSearches() {
         localSearchJob?.cancel()
         remoteSearchJob?.cancel()
         ptSearchJob?.cancel()
+    }
+
+    private fun resetState(
+        cur: SearchState,
+        query: String,
+        localBusy: Boolean,
+        remoteBusy: Boolean,
+        preserveBanner: Boolean = false,
+    ): SearchState = cur.copy(
+        query = query,
+        localBusy = localBusy,
+        remoteBusy = remoteBusy,
+        searched = false,
+        searchError = null,
+        suggestedAlternateQuery = null,
+        localAlbums = emptyList(),
+        remoteResult = SearchResult.Empty,
+        result = SearchResult.Empty,
+        rankedSongs = emptyList(),
+        ptPanelOpen = false,
+        ptBusy = false,
+        ptSearched = false,
+        ptResults = emptyList(),
+        ptRecommended = null,
+        ptResolvedAlbums = emptyList(),
+        ptSiteErrors = emptyMap(),
+        ptError = null,
+        actionBanner = if (preserveBanner) cur.actionBanner else null,
+    )
+
+    private fun runSearch(raw: String, immediateRemote: Boolean) {
+        val token = searchTokenGen.incrementAndGet()
+        cancelActiveSearches()
+        val scopedFolder = repo.selectedMusicFolderId.value != null
         _state.update {
-            it.copy(
-                localBusy = true,
-                remoteBusy = true,
-                searched = false,
-                searchError = null,
-            )
+            resetState(it, query = raw, localBusy = !scopedFolder, remoteBusy = true, preserveBanner = true)
         }
-        launchProgressiveSearch(raw, token, immediateRemote = immediateRemote)
+        launchProgressiveSearch(
+            raw = raw,
+            token = token,
+            immediateLocal = true,
+            immediateRemote = immediateRemote,
+            scopedFolder = scopedFolder,
+        )
     }
 
     /**
      * Runs local Room cache and primary Navidrome `search3` as independent, non-blocking tracks:
-     *   1. Local cache runs immediately (no remote debounce) on IO/Default and displays cached
-     *      albums right away.
-     *   2. Primary Navidrome search is debounced (remote only) and fires a SINGLE `repo.search`
-     *      call; song quality ranking & deduplication run off-main on [defaultDispatcher].
+     *   1. Local cache runs after a brief independent debounce (60ms on typing) using indexed
+     *      FTS4 first, falling back to escaped LIKE only when FTS lacks sufficient results.
+     *      Skipped completely when a specific music folder filter is active so global cached
+     *      albums never leak into scoped folder queries.
+     *   2. Primary Navidrome search is debounced (250ms remote only) and fires a SINGLE
+     *      `repo.search` call; song quality ranking & deduplication run off-main on [defaultDispatcher].
      *   3. Secondary lookups (variant queries, PT metadata) NEVER block and NEVER auto-run.
      */
-    private fun launchProgressiveSearch(raw: String, token: Long, immediateRemote: Boolean) {
+    private fun launchProgressiveSearch(
+        raw: String,
+        token: Long,
+        immediateLocal: Boolean,
+        immediateRemote: Boolean,
+        scopedFolder: Boolean,
+    ) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
 
-        // Track 1: Prompt local Room cache (NO debounce, off-main normalization + IO query)
-        localSearchJob = viewModelScope.launch {
-            try {
-                val (normalized, match, altSuggestion) = withContext(defaultDispatcher) {
-                    val norm = normalizer.normalize(trimmed, appContext)
-                    val fts = FtsQuery.build(norm)
-                    val searchable = normalizer.searchableTitle(trimmed)
-                    val alt = when {
-                        norm.isNotBlank() && !norm.equals(trimmed, ignoreCase = true) -> norm
-                        searchable.isNotBlank() && !searchable.equals(trimmed, ignoreCase = true) -> searchable
-                        else -> null
+        // Track 1: Indexed FTS4 local cache with brief independent debounce (skipped in scoped folders)
+        if (!scopedFolder) {
+            localSearchJob = viewModelScope.launch {
+                try {
+                    if (!immediateLocal) delay(LOCAL_DEBOUNCE_MS)
+                    if (token != searchTokenGen.get()) return@launch
+
+                    val (normalized, match, altSuggestion) = withContext(defaultDispatcher) {
+                        val norm = normalizer.normalize(trimmed, appContext)
+                        val fts = FtsQuery.build(norm)
+                        val alt = norm.takeIf { it.isNotBlank() && !it.equals(trimmed, ignoreCase = true) }
+                            ?: normalizer.searchableTitle(trimmed)
+                                .takeIf { it.isNotBlank() && !it.equals(trimmed, ignoreCase = true) }
+                        Triple(norm, fts, alt)
                     }
-                    Triple(norm, fts, alt)
-                }
-                if (token != searchTokenGen.get()) return@launch
+                    if (token != searchTokenGen.get()) return@launch
 
-                val localEntities = withContext(ioDispatcher) {
-                    val ftsRows = if (match.isBlank()) emptyList()
-                    else runCatching { ftsDao.searchMatch(match) }.getOrDefault(emptyList())
-                    val substrRows = searchLocalAlbumsSubstring(normalized)
-                    if (substrRows.isEmpty()) ftsRows else (ftsRows + substrRows)
-                }
-                if (token != searchTokenGen.get()) return@launch
+                    val localEntities = withContext(ioDispatcher) {
+                        val ftsRows = if (match.isBlank()) {
+                            emptyList()
+                        } else {
+                            try {
+                                ftsDao.searchMatch(match)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
+                        }
+                        if (token != searchTokenGen.get()) return@withContext emptyList()
+                        if (!needsSubstringFallback(normalized, ftsRows)) {
+                            ftsRows
+                        } else {
+                            val substrRows = searchLocalAlbumsSubstring(normalized)
+                            if (substrRows.isEmpty()) ftsRows else (ftsRows + substrRows)
+                        }
+                    }
+                    if (token != searchTokenGen.get()) return@launch
 
-                val localAlbums = withContext(defaultDispatcher) {
-                    localEntities.distinctBy { it.id }.map { it.toDomain() }
-                }
-                if (token != searchTokenGen.get()) return@launch
+                    val localAlbums = withContext(defaultDispatcher) {
+                        localEntities.distinctBy { it.id }.map { it.toDomain() }
+                    }
+                    if (token != searchTokenGen.get()) return@launch
 
-                _state.update { cur ->
-                    val mergedAlbums = mergeAlbums(cur.remoteResult.albums, localAlbums)
-                    cur.copy(
-                        localBusy = false,
-                        localAlbums = localAlbums,
-                        suggestedAlternateQuery = altSuggestion,
-                        result = cur.remoteResult.copy(albums = mergedAlbums),
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (token == searchTokenGen.get()) {
-                    _state.update { it.copy(localBusy = false) }
+                    _state.update { cur ->
+                        val mergedAlbums = mergeAlbums(cur.remoteResult.albums, localAlbums)
+                        cur.copy(
+                            localBusy = false,
+                            localAlbums = localAlbums,
+                            suggestedAlternateQuery = altSuggestion,
+                            result = cur.remoteResult.copy(albums = mergedAlbums),
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (token == searchTokenGen.get()) {
+                        _state.update { it.copy(localBusy = false) }
+                    }
                 }
             }
         }
@@ -464,7 +432,11 @@ class SearchViewModel @Inject constructor(
 
                         var hasAnyHits = false
                         _state.update { cur ->
-                            val mergedAlbums = mergeAlbums(remote.albums, cur.localAlbums)
+                            val mergedAlbums = if (scopedFolder) {
+                                remote.albums
+                            } else {
+                                mergeAlbums(remote.albums, cur.localAlbums)
+                            }
                             val merged = remote.copy(albums = mergedAlbums)
                             hasAnyHits = merged.artists.isNotEmpty() ||
                                 merged.albums.isNotEmpty() ||
@@ -485,7 +457,7 @@ class SearchViewModel @Inject constructor(
                         _state.update { cur ->
                             cur.copy(
                                 remoteBusy = false,
-                                searched = true,
+                                searched = false,
                                 searchError = errMsg,
                             )
                         }
@@ -498,7 +470,7 @@ class SearchViewModel @Inject constructor(
                     _state.update { cur ->
                         cur.copy(
                             remoteBusy = false,
-                            searched = true,
+                            searched = false,
                             searchError = e.message ?: "搜索失败",
                         )
                     }
@@ -528,15 +500,22 @@ class SearchViewModel @Inject constructor(
 
     /**
      * SQLite FTS4 default tokenizer splits only on whitespace/punctuation, so CJK substrings
-     * like "杰伦" miss "周杰伦" in FTS4. This LIKE query covers single and multi-token CJK substrings.
+     * like "青色" in "专辑青色测试" miss FTS4 even when prefix matches exist. Runs a single
+     * escaped LIKE query after the local debounce and rethrows CancellationException cleanly.
      */
     private suspend fun searchLocalAlbumsSubstring(normalized: String): List<CachedAlbumEntity> {
         if (normalized.isBlank()) return emptyList()
-        val tokens = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val tokens = normalized.split(WHITESPACE_REGEX).filter { it.isNotBlank() }
         if (tokens.isEmpty()) return emptyList()
         val seedToken = tokens.maxByOrNull { it.length } ?: return emptyList()
-        val candidates = runCatching { cachedAlbumDao.searchNormalized(seedToken) }
-            .getOrDefault(emptyList())
+        val escapedSeed = FtsQuery.escapeLike(seedToken)
+        val candidates = try {
+            cachedAlbumDao.searchNormalized(escapedSeed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         if (tokens.size == 1) return candidates
         return candidates.filter { album ->
             val haystack = "${album.nameNormalized} ${album.artistNormalized}"
@@ -545,7 +524,26 @@ class SearchViewModel @Inject constructor(
     }
 
     companion object {
+        internal const val LOCAL_DEBOUNCE_MS = 60L
         internal const val REMOTE_DEBOUNCE_MS = 250L
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        /**
+         * For CJK queries, always run a single escaped substring lookup after the local debounce
+         * because FTS4 whitespace tokenization misses infix CJK albums (e.g. "专辑青色测试") even
+         * when exact or many prefix FTS hits exist. Non-CJK queries keep the FTS-only fast path
+         * whenever indexed FTS returns hits.
+         */
+        internal fun needsSubstringFallback(normalized: String, ftsRows: List<CachedAlbumEntity>): Boolean {
+            if (normalized.isBlank()) return false
+            if (containsCjk(normalized)) return true
+            return ftsRows.isEmpty()
+        }
+
+        internal fun containsCjk(text: String): Boolean = text.any { ch ->
+            val cp = ch.code
+            cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF
+        }
     }
 }
 
@@ -575,6 +573,32 @@ data class SearchState(
     val actionBanner: String? = null,
 ) {
     val busy: Boolean get() = localBusy || remoteBusy
+
+    /** True ONLY after a non-blank query completes cleanly with zero library matches and no error. */
+    val isConfirmedEmpty: Boolean
+        get() = query.isNotBlank() &&
+            searched &&
+            !localBusy &&
+            !remoteBusy &&
+            searchError == null &&
+            result.artists.isEmpty() &&
+            result.albums.isEmpty() &&
+            rankedSongs.isEmpty()
+
+    /** True when manual PT search returned results from some providers while others errored. */
+    val hasPartialPtFailure: Boolean
+        get() = ptSearched && !ptBusy && ptError == null &&
+            ptResults.isNotEmpty() && ptSiteErrors.isNotEmpty()
+
+    /** True when manual PT search returned zero results AND one or more providers errored (not confirmed empty). */
+    val isPtAllProvidersFailed: Boolean
+        get() = ptSearched && !ptBusy && ptError == null &&
+            ptResults.isEmpty() && ptSiteErrors.isNotEmpty()
+
+    /** True ONLY when manual PT search completed cleanly with zero results and zero provider errors. */
+    val isPtConfirmedEmpty: Boolean
+        get() = ptSearched && !ptBusy && ptError == null &&
+            ptResults.isEmpty() && ptSiteErrors.isEmpty()
 }
 
 private fun CachedAlbumEntity.toDomain(): Album = Album(

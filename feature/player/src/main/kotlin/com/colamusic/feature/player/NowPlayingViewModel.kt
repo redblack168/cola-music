@@ -7,6 +7,7 @@ import com.colamusic.core.lyrics.LyricsCandidateView
 import com.colamusic.core.lyrics.LyricsRepository
 import com.colamusic.core.lyrics.LyricsRequest
 import com.colamusic.core.model.Lyrics
+import com.colamusic.core.model.PlaybackQualityState
 import com.colamusic.core.model.Playlist
 import com.colamusic.core.model.Song
 import com.colamusic.core.model.StreamKind
@@ -33,6 +34,7 @@ class NowPlayingViewModel @Inject constructor(
 ) : ViewModel() {
     val song: StateFlow<Song?> = controller.currentSong
     val streamKind: StateFlow<StreamKind> = controller.streamKind
+    val playbackQuality: StateFlow<PlaybackQualityState> = controller.playbackQuality
     val isPlaying: StateFlow<Boolean> = controller.isPlaying
     val position: StateFlow<Long> = controller.positionMs
     val duration: StateFlow<Long> = controller.durationMs

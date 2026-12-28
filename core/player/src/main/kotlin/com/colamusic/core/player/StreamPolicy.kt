@@ -36,52 +36,80 @@ class StreamPolicy @Inject constructor(
     private val activeServer: ActiveServerPreferences,
 ) {
     fun resolve(song: Song, policy: QualityPolicy, allowOnMobileData: Boolean = false): StreamInfo {
-        val metered = isMeteredConnection()
-        val kind: StreamKind
-        val formatRaw: Boolean
-        val maxBitRate: Int?
-
-        when (policy) {
-            QualityPolicy.Original, QualityPolicy.LosslessPreferred -> {
-                formatRaw = true
-                maxBitRate = null
-                kind = StreamKind.Original
-            }
-            QualityPolicy.MobileSmart -> {
-                if (metered && !allowOnMobileData) {
-                    formatRaw = false
-                    maxBitRate = 320
-                    kind = StreamKind.Transcoded
-                } else {
-                    formatRaw = true
-                    maxBitRate = null
-                    kind = StreamKind.Original
-                }
-            }
-        }
-
         val server = activeServer.valueNow()
-        val effectiveFormatRaw = if (server == ServerType.Subsonic) formatRaw else true
-        val effectiveMaxBitRate = if (server == ServerType.Subsonic) maxBitRate else null
-        val effectiveKind = if (effectiveFormatRaw) StreamKind.Original else StreamKind.Transcoded
+        val plan = computePlan(
+            policy = policy,
+            metered = isMeteredConnection(),
+            allowOnMobileData = allowOnMobileData,
+            server = server,
+        )
 
         val url = when (server) {
             ServerType.Plex -> plexStreamUrl(song) ?: ""
             ServerType.Emby, ServerType.Jellyfin -> embyStreamUrl(song) ?: ""
             ServerType.Subsonic -> {
                 val cfg = sessionStore.current.value
-                    ?: return StreamInfo("", StreamKind.Unknown, null, null, null)
-                SubsonicUrls.streamUrl(cfg, song.id, formatRaw = effectiveFormatRaw, maxBitRate = effectiveMaxBitRate)
+                    ?: return StreamInfo("", StreamKind.Unknown, null, null, null, policy)
+                SubsonicUrls.streamUrl(
+                    config = cfg,
+                    songId = song.id,
+                    formatRaw = plan.formatRaw,
+                    maxBitRate = plan.maxBitRate,
+                )
             }
         }
 
         return StreamInfo(
             url = url,
-            kind = effectiveKind,
-            requestedFormat = if (effectiveFormatRaw) "raw" else "mp3",
-            maxBitRate = effectiveMaxBitRate,
+            kind = plan.kind,
+            requestedFormat = plan.requestedFormat,
+            maxBitRate = plan.maxBitRate,
             contentType = song.contentType,
+            requestedPolicy = policy,
         )
+    }
+
+    internal data class StreamRequestPlan(
+        val formatRaw: Boolean,
+        val maxBitRate: Int?,
+        val kind: StreamKind,
+        val requestedFormat: String?,
+    )
+
+    companion object {
+        internal fun computePlan(
+            policy: QualityPolicy,
+            metered: Boolean,
+            allowOnMobileData: Boolean,
+            server: ServerType,
+        ): StreamRequestPlan {
+            val wantRaw: Boolean
+            val wantMaxBitRate: Int?
+            when (policy) {
+                QualityPolicy.Original, QualityPolicy.LosslessPreferred -> {
+                    wantRaw = true
+                    wantMaxBitRate = null
+                }
+                QualityPolicy.MobileSmart -> {
+                    if (metered && !allowOnMobileData) {
+                        wantRaw = false
+                        wantMaxBitRate = 320
+                    } else {
+                        wantRaw = true
+                        wantMaxBitRate = null
+                    }
+                }
+            }
+            val effectiveFormatRaw = if (server == ServerType.Subsonic) wantRaw else true
+            val effectiveMaxBitRate = if (server == ServerType.Subsonic) wantMaxBitRate else null
+            return StreamRequestPlan(
+                formatRaw = effectiveFormatRaw,
+                maxBitRate = effectiveMaxBitRate,
+                kind = if (effectiveFormatRaw) StreamKind.Original else StreamKind.Transcoded,
+                // Never guess a transcoded codec ("mp3"/"opus"): Subsonic server selects when format= is omitted.
+                requestedFormat = if (effectiveFormatRaw) "raw" else null,
+            )
+        }
     }
 
     /** Resolves an authenticated direct download URL for the currently active backend. */

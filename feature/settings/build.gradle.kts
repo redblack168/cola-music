@@ -23,6 +23,7 @@ dependencies {
     implementation(project(":core:common"))
     implementation(project(":core:network"))
     implementation(project(":core:player"))
+    implementation(project(":core:download"))
     implementation(project(":core:lyrics"))
     implementation(project(":core:diagnostics"))
     implementation(project(":core:ui"))
@@ -40,4 +41,8 @@ dependencies {
     implementation(libs.datastore.preferences)
     implementation(libs.coroutines.android)
     debugImplementation(libs.compose.ui.tooling)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.mockk)
+    testImplementation(libs.coroutines.test)
 }

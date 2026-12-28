@@ -271,8 +271,8 @@ fun SettingsScreen(
             )
             CardDivider()
             SwitchSettingRow(
-                title = "仅 Wi-Fi 下载缓存",
-                subtitle = "避免移动流量消耗，默认开启",
+                title = "仅 Wi-Fi 离线下载",
+                subtitle = "移动数据下不触发离线下载任务，默认开启",
                 checked = state.wifiOnlyCache,
                 onCheckedChange = vm::setWifiOnlyCache,
             )

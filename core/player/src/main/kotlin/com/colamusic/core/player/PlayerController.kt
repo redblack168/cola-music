@@ -2,10 +2,14 @@ package com.colamusic.core.player
 
 import android.content.ComponentName
 import android.content.Context
+import android.os.Bundle
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.colamusic.core.common.Logx
@@ -14,6 +18,8 @@ import com.colamusic.core.database.entity.RecentSongEntity
 import com.colamusic.core.download.DownloadRepository
 import com.colamusic.core.lyrics.LyricsRepository
 import com.colamusic.core.lyrics.LyricsRequest
+import com.colamusic.core.model.ObservedAudioFormat
+import com.colamusic.core.model.PlaybackQualityState
 import com.colamusic.core.model.QualityPolicy
 import com.colamusic.core.model.Song
 import com.colamusic.core.model.StreamInfo
@@ -66,6 +72,9 @@ class PlayerController @Inject constructor(
 
     private val _streamKind = MutableStateFlow(StreamKind.Unknown)
     val streamKind: StateFlow<StreamKind> = _streamKind.asStateFlow()
+
+    private val _playbackQuality = MutableStateFlow(PlaybackQualityState())
+    val playbackQuality: StateFlow<PlaybackQualityState> = _playbackQuality.asStateFlow()
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -187,6 +196,20 @@ class PlayerController @Inject constructor(
         }
     }
 
+    internal fun setActiveTrackQuality(song: Song, quality: PlaybackQualityState) {
+        // Always clear stale observed codec when switching tracks.
+        val clean = quality.copy(observed = null)
+        _currentSong.value = song
+        _playbackQuality.value = clean
+        _streamKind.value = clean.effectiveKind(song.isLossless)
+    }
+
+    internal fun applyObservedFormat(observed: ObservedAudioFormat?) {
+        val next = _playbackQuality.value.copy(observed = observed)
+        _playbackQuality.value = next
+        _streamKind.value = next.effectiveKind(_currentSong.value?.isLossless == true)
+    }
+
     fun play(song: Song): Job {
         playJob?.cancel()
         val job = scope.launch {
@@ -209,8 +232,7 @@ class PlayerController @Inject constructor(
                 c.setMediaItem(song.toMediaItem(info))
                 c.prepare()
                 c.playWhenReady = true
-                _currentSong.value = song
-                _streamKind.value = info.kind
+                setActiveTrackQuality(song, qualityFromStreamInfo(info))
                 _error.value = null
                 Logx.i("player", "play(${song.id}) kind=${info.kind} url=${info.url.take(80)}")
             } catch (e: CancellationException) {
@@ -263,8 +285,7 @@ class PlayerController @Inject constructor(
                 c.setMediaItems(items, safeStart, 0L)
                 c.prepare()
                 c.playWhenReady = true
-                _currentSong.value = startSong
-                _streamKind.value = startInfo.kind
+                setActiveTrackQuality(startSong, qualityFromStreamInfo(startInfo))
                 _error.value = null
                 Logx.i("player", "playQueue() size=${items.size} start=$safeStart")
             } catch (e: CancellationException) {
@@ -377,23 +398,9 @@ class PlayerController @Inject constructor(
 
     /**
      * Kicks off a best-effort background fetch of the song's lyrics (via the
-     * full provider chain, cached to Room + filesDir/lyrics/). Lyrics screen
-     * and notification will see the cached copy next time without a round-trip.
-     *
-     * The metadata (title/artist/album/track/disc/duration/bitRate/sampleRate/
-     * bitDepth/suffix/coverArt) is already part of the Song object we received
-     * from the library browse, so there's nothing additional to persist there —
-     * the existing Room caching happens on album load.
-     *
-     * Note on "store back to the server": Navidrome / Subsonic does not expose
-     * write endpoints for track tags or lyrics — only favorites, ratings,
-     * playlists, shares. Lyrics therefore always cache client-side.
+     * full provider chain, cached to Room + filesDir/lyrics/).
      */
     private fun prefetchMetadata(song: Song) {
-        // Tell the lyrics repo which song is now "active" — any in-flight
-        // resolver work for a previous song will silently drop its result
-        // when it completes (race fix; without this, a slow lookup for the
-        // previous track can overwrite the new track's lyrics flow).
         lyricsRepo.setActiveSong(song.id)
         scope.launch {
             runCatching {
@@ -425,6 +432,7 @@ class PlayerController @Inject constructor(
                 requestedFormat = song.suffix,
                 maxBitRate = null,
                 contentType = song.contentType,
+                requestedPolicy = policy,
             )
         }
         return streamPolicy.resolve(song, policy, allow)
@@ -438,18 +446,18 @@ class PlayerController @Inject constructor(
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val song = mediaItem?.toSongOrNull()
             if (song != null) {
-                _currentSong.value = song
+                // Preserve the item's actual baked policy/kind and immediately clear stale codec.
+                setActiveTrackQuality(song, mediaItem.toPlaybackQualityState())
                 logRecent(song)
-                // Refresh the stream-kind chip (original vs. transcoded etc.)
-                // AND kick a lyrics prefetch for the new track. Without this,
-                // auto-advance through a queue would never populate lyrics
-                // because prefetchMetadata is only called from play/playQueue.
                 prefetchMetadata(song)
-                scope.launch {
-                    val policy = preferences.policy.first()
-                    val allow = preferences.allowMobileOriginal.first()
-                    _streamKind.value = resolveStream(song, policy, allow).kind
-                }
+            } else {
+                applyObservedFormat(null)
+            }
+        }
+        override fun onTracksChanged(tracks: Tracks) {
+            val observed = extractObservedAudio(tracks)
+            if (observed != null) {
+                applyObservedFormat(observed)
             }
         }
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -495,9 +503,13 @@ class PlayerController @Inject constructor(
         rebuildQueue(c)
         val mi = runCatching { c.currentMediaItem }.getOrNull()
         val song = mi?.toSongOrNull()
-        if (song != null && _currentSong.value?.id != song.id) {
-            _currentSong.value = song
+        if (song != null && (_currentSong.value?.id != song.id || _playbackQuality.value.streamKind == StreamKind.Unknown)) {
+            setActiveTrackQuality(song, mi.toPlaybackQualityState())
             prefetchMetadata(song)
+        }
+        val observed = runCatching { extractObservedAudio(c.currentTracks) }.getOrNull()
+        if (observed != null) {
+            applyObservedFormat(observed)
         }
     }
 
@@ -514,58 +526,192 @@ class PlayerController @Inject constructor(
                     .setAlbumArtist(artist)
                     .setTrackNumber(track)
                     .setDiscNumber(disc)
-                    .setExtras(android.os.Bundle().apply {
-                        putString(META_SUFFIX, suffix)
-                        putInt(META_BITRATE, bitRate ?: 0)
-                        putInt(META_SAMPLE_RATE, sampleRate ?: 0)
-                        putInt(META_BIT_DEPTH, bitDepth ?: 0)
-                        putString(META_STREAM_KIND, info.kind.name)
-                        putString(META_COVER_ART, coverArt)
-                        putInt(META_DURATION, duration)
-                        putString(META_ALBUM_ID, albumId)
-                        putString(META_ARTIST_ID, artistId)
-                        putBoolean(META_STARRED, starred)
-                        putString(META_PATH, path)
-                        putString(META_REAL_ARTIST, artist)
-                    })
+                    .setExtras(packMediaItemExtras(this, info))
                     .build()
             )
             .build()
 
     private fun MediaItem.toSongOrNull(): Song? {
         val e = mediaMetadata.extras ?: return null
-        return Song(
-            id = mediaId,
+        return unpackSongFromExtras(
+            mediaId = mediaId,
             title = mediaMetadata.title?.toString() ?: "",
             album = mediaMetadata.albumTitle?.toString(),
-            albumId = e.getString(META_ALBUM_ID),
-            artist = e.getString(META_REAL_ARTIST) ?: mediaMetadata.artist?.toString(),
-            artistId = e.getString(META_ARTIST_ID),
+            artistFallback = mediaMetadata.artist?.toString(),
             track = mediaMetadata.trackNumber,
             disc = mediaMetadata.discNumber,
-            duration = e.getInt(META_DURATION, 0),
-            bitRate = e.getInt(META_BITRATE).takeIf { it > 0 },
-            sampleRate = e.getInt(META_SAMPLE_RATE).takeIf { it > 0 },
-            bitDepth = e.getInt(META_BIT_DEPTH).takeIf { it > 0 },
-            suffix = e.getString(META_SUFFIX),
-            coverArt = e.getString(META_COVER_ART),
-            starred = e.getBoolean(META_STARRED, false),
-            path = e.getString(META_PATH),
+            extras = BundleExtrasReader(e),
         )
     }
 
+    private fun MediaItem.toPlaybackQualityState(): PlaybackQualityState {
+        val e = mediaMetadata.extras ?: return PlaybackQualityState()
+        return unpackQualityFromExtras(BundleExtrasReader(e))
+    }
+
+    internal interface ExtrasReader {
+        fun getString(key: String): String?
+        fun getInt(key: String, default: Int = 0): Int
+        fun getLong(key: String, default: Long = 0L): Long
+        fun getBoolean(key: String, default: Boolean = false): Boolean
+    }
+
+    private class BundleExtrasReader(private val bundle: Bundle) : ExtrasReader {
+        override fun getString(key: String): String? = bundle.getString(key)
+        override fun getInt(key: String, default: Int): Int = bundle.getInt(key, default)
+        override fun getLong(key: String, default: Long): Long = bundle.getLong(key, default)
+        override fun getBoolean(key: String, default: Boolean): Boolean = bundle.getBoolean(key, default)
+    }
+
     companion object {
-        private const val META_SUFFIX = "cola.suffix"
-        private const val META_BITRATE = "cola.bitrate"
-        private const val META_SAMPLE_RATE = "cola.sampleRate"
-        private const val META_BIT_DEPTH = "cola.bitDepth"
-        private const val META_STREAM_KIND = "cola.streamKind"
-        private const val META_COVER_ART = "cola.coverArt"
-        private const val META_DURATION = "cola.duration"
-        private const val META_ALBUM_ID = "cola.albumId"
-        private const val META_ARTIST_ID = "cola.artistId"
-        private const val META_STARRED = "cola.starred"
-        private const val META_PATH = "cola.path"
+        internal const val META_SUFFIX = "cola.suffix"
+        internal const val META_BITRATE = "cola.bitrate"
+        internal const val META_SAMPLE_RATE = "cola.sampleRate"
+        internal const val META_BIT_DEPTH = "cola.bitDepth"
+        internal const val META_CHANNEL_COUNT = "cola.channelCount"
+        internal const val META_CONTENT_TYPE = "cola.contentType"
+        internal const val META_SIZE = "cola.size"
+        internal const val META_STREAM_KIND = "cola.streamKind"
+        internal const val META_REQUESTED_POLICY = "cola.requestedPolicy"
+        internal const val META_REQUESTED_FORMAT = "cola.requestedFormat"
+        internal const val META_MAX_BITRATE = "cola.maxBitRate"
+        internal const val META_COVER_ART = "cola.coverArt"
+        internal const val META_DURATION = "cola.duration"
+        internal const val META_ALBUM_ID = "cola.albumId"
+        internal const val META_ARTIST_ID = "cola.artistId"
+        internal const val META_STARRED = "cola.starred"
+        internal const val META_PATH = "cola.path"
         const val META_REAL_ARTIST = "cola.realArtist"
+
+        internal fun qualityFromStreamInfo(info: StreamInfo): PlaybackQualityState =
+            PlaybackQualityState(
+                streamKind = info.kind,
+                requestedPolicy = info.requestedPolicy,
+                requestedFormat = info.requestedFormat,
+                requestedMaxBitRateKbps = info.maxBitRate,
+                observed = null,
+            )
+
+        internal fun packExtrasMap(song: Song, info: StreamInfo): Map<String, Any?> = mapOf(
+            META_SUFFIX to song.suffix,
+            META_BITRATE to (song.bitRate ?: 0),
+            META_SAMPLE_RATE to (song.sampleRate ?: 0),
+            META_BIT_DEPTH to (song.bitDepth ?: 0),
+            META_CHANNEL_COUNT to (song.channelCount ?: 0),
+            META_CONTENT_TYPE to song.contentType,
+            META_SIZE to (song.size ?: 0L),
+            META_STREAM_KIND to info.kind.name,
+            META_REQUESTED_POLICY to info.requestedPolicy.name,
+            META_REQUESTED_FORMAT to info.requestedFormat,
+            META_MAX_BITRATE to (info.maxBitRate ?: 0),
+            META_COVER_ART to song.coverArt,
+            META_DURATION to song.duration,
+            META_ALBUM_ID to song.albumId,
+            META_ARTIST_ID to song.artistId,
+            META_STARRED to song.starred,
+            META_PATH to song.path,
+            META_REAL_ARTIST to song.artist,
+        )
+
+        private fun packMediaItemExtras(song: Song, info: StreamInfo): Bundle = Bundle().apply {
+            for ((k, v) in packExtrasMap(song, info)) {
+                when (v) {
+                    is String -> putString(k, v)
+                    is Int -> putInt(k, v)
+                    is Long -> putLong(k, v)
+                    is Boolean -> putBoolean(k, v)
+                }
+            }
+        }
+
+        internal fun unpackSongFromExtras(
+            mediaId: String,
+            title: String,
+            album: String?,
+            artistFallback: String?,
+            track: Int?,
+            disc: Int?,
+            extras: ExtrasReader,
+        ): Song = Song(
+            id = mediaId,
+            title = title,
+            album = album,
+            albumId = extras.getString(META_ALBUM_ID),
+            artist = extras.getString(META_REAL_ARTIST) ?: artistFallback,
+            artistId = extras.getString(META_ARTIST_ID),
+            track = track,
+            disc = disc,
+            duration = extras.getInt(META_DURATION, 0),
+            bitRate = extras.getInt(META_BITRATE).takeIf { it > 0 },
+            sampleRate = extras.getInt(META_SAMPLE_RATE).takeIf { it > 0 },
+            bitDepth = extras.getInt(META_BIT_DEPTH).takeIf { it > 0 },
+            channelCount = extras.getInt(META_CHANNEL_COUNT).takeIf { it > 0 },
+            contentType = extras.getString(META_CONTENT_TYPE),
+            suffix = extras.getString(META_SUFFIX),
+            size = extras.getLong(META_SIZE).takeIf { it > 0L },
+            coverArt = extras.getString(META_COVER_ART),
+            starred = extras.getBoolean(META_STARRED, false),
+            path = extras.getString(META_PATH),
+        )
+
+        internal fun unpackQualityFromExtras(extras: ExtrasReader): PlaybackQualityState {
+            val kind = extras.getString(META_STREAM_KIND)
+                ?.let { runCatching { StreamKind.valueOf(it) }.getOrNull() }
+                ?: StreamKind.Unknown
+            val policy = extras.getString(META_REQUESTED_POLICY)
+                ?.let { runCatching { QualityPolicy.valueOf(it) }.getOrNull() }
+                ?: QualityPolicy.Original
+            return PlaybackQualityState(
+                streamKind = kind,
+                requestedPolicy = policy,
+                requestedFormat = extras.getString(META_REQUESTED_FORMAT),
+                requestedMaxBitRateKbps = extras.getInt(META_MAX_BITRATE).takeIf { it > 0 },
+                observed = null,
+            )
+        }
+
+        /**
+         * Extracts the selected audio track's decoder-input [Format] from Media3 [Tracks].
+         * Returns null if no audio track is currently selected.
+         */
+        internal fun extractObservedAudio(tracks: Tracks): ObservedAudioFormat? {
+            for (group in tracks.groups) {
+                if (group.type != C.TRACK_TYPE_AUDIO || !group.isSelected) continue
+                for (i in 0 until group.length) {
+                    if (group.isTrackSelected(i)) {
+                        return extractObservedAudio(group.getTrackFormat(i))
+                    }
+                }
+            }
+            return null
+        }
+
+        internal fun extractObservedAudio(format: Format): ObservedAudioFormat? {
+            val sampleMime = format.sampleMimeType?.takeIf { it.isNotBlank() }
+            val containerMime = format.containerMimeType?.takeIf { it.isNotBlank() }
+            val codecs = format.codecs?.takeIf { it.isNotBlank() }
+            val sampleRate = format.sampleRate.takeIf { it != Format.NO_VALUE && it > 0 }
+            val channels = format.channelCount.takeIf { it != Format.NO_VALUE && it > 0 }
+            val bitrate = format.bitrate.takeIf { it != Format.NO_VALUE && it > 0 }
+            val bitDepth = when (format.pcmEncoding) {
+                C.ENCODING_PCM_8BIT -> 8
+                C.ENCODING_PCM_16BIT, C.ENCODING_PCM_16BIT_BIG_ENDIAN -> 16
+                C.ENCODING_PCM_24BIT, C.ENCODING_PCM_24BIT_BIG_ENDIAN -> 24
+                C.ENCODING_PCM_32BIT, C.ENCODING_PCM_32BIT_BIG_ENDIAN, C.ENCODING_PCM_FLOAT -> 32
+                else -> null
+            }
+            if (sampleMime == null && containerMime == null && sampleRate == null && bitrate == null) {
+                return null
+            }
+            return ObservedAudioFormat(
+                sampleMimeType = sampleMime,
+                containerMimeType = containerMime,
+                codecs = codecs,
+                sampleRateHz = sampleRate,
+                channelCount = channels,
+                bitrateBps = bitrate,
+                bitDepth = bitDepth,
+            )
+        }
     }
 }
