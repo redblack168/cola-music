@@ -25,7 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -37,6 +37,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -70,7 +72,6 @@ import com.colamusic.core.model.AudioQualityTier
 import com.colamusic.core.model.RankedSongGroup
 import com.colamusic.core.model.Song
 import com.colamusic.core.model.SongQualityRanker
-import com.colamusic.core.network.bridge.PtDownloadJob
 import com.colamusic.core.network.bridge.PtTorrentCandidate
 import com.colamusic.core.ui.ColaFormatters
 import com.colamusic.core.ui.CoverArt
@@ -85,6 +86,7 @@ fun SearchScreen(
     onOpenNowPlaying: () -> Unit,
     onAlbumClick: (Album) -> Unit,
     onArtistClick: (Artist) -> Unit,
+    onOpenBridgeSettings: () -> Unit = {},
     vm: SearchViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -100,7 +102,7 @@ fun SearchScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 10.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -109,28 +111,25 @@ fun SearchScreen(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = vm::scanAndRefresh, enabled = !state.scanning) {
+            TextButton(
+                onClick = vm::scanAndRefresh,
+                enabled = !state.scanning,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
                 if (state.scanning) {
-                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
                 } else {
-                    Icon(
-                        Icons.Default.Refresh,
-                        contentDescription = "扫描并刷新曲库",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
                 }
+                Spacer(Modifier.width(4.dp))
+                Text(if (state.scanning) "扫库中…" else "刷新曲库", style = MaterialTheme.typography.labelLarge)
             }
         }
 
         OutlinedTextField(
             value = state.query,
             onValueChange = vm::updateQuery,
-            placeholder = {
-                Text(
-                    if (state.bridgeConfigured) "搜索歌曲、专辑、艺术家或 PT 无损资源"
-                    else "搜索歌曲、专辑、艺术家（支持简繁与拼音）"
-                )
-            },
+            placeholder = { Text("搜索歌曲、专辑、艺术家（支持简繁与拼音）") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = if (state.query.isNotEmpty()) {
                 {
@@ -151,16 +150,46 @@ fun SearchScreen(
                 .padding(horizontal = 16.dp),
         )
 
+        // Clearly visible explicit PT 搜索 control + status indicator (manual metadata-only, never auto-runs)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilledTonalButton(
+                onClick = vm::searchPt,
+                enabled = !state.ptBusy,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                if (state.ptBusy) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                } else {
+                    Icon(Icons.Default.CloudQueue, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Text("PT 搜索", style = MaterialTheme.typography.labelLarge)
+            }
+            Text(
+                if (state.bridgeConfigured) "仅在手动点击时查询 fnOS PT 元数据"
+                else "可选：点击可查看 fnOS PT 元数据配置状态",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
         if (state.busy || state.ptBusy || state.scanning) {
-            Spacer(Modifier.height(6.dp))
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
                     .height(2.dp),
             )
-        } else {
-            Spacer(Modifier.height(8.dp))
         }
 
         state.scanStatusText?.let { scanMsg ->
@@ -209,22 +238,38 @@ fun SearchScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 28.dp),
         ) {
-            // Active / Ready fnOS download jobs pinned at top
-            if (state.jobs.isNotEmpty()) {
-                item(key = "sec-jobs") {
-                    SectionHeader("fnOS 下载与入库（${state.jobs.size}）")
-                }
-                items(state.jobs.take(5), key = { "job-${it.jobId}" }) { job ->
-                    DownloadJobCard(
-                        job = job,
-                        playing = state.playingJobId == job.jobId,
-                        onPlay = { vm.playCompletedJob(job, onOpenNowPlaying) },
-                        onDismiss = { vm.dismissJob(job.jobId) },
-                    )
+            // Optional one-tap normalized query chip (e.g. Traditional -> Simplified), manual only
+            val suggested = state.suggestedAlternateQuery
+            if (state.query.isNotBlank() && state.searched && !suggested.isNullOrBlank()) {
+                item(key = "suggested-norm") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AssistChip(
+                            onClick = { vm.applySuggestedQuery(suggested) },
+                            label = { Text("改搜「$suggested」") },
+                            leadingIcon = {
+                                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                        )
+                    }
                 }
             }
 
             if (state.query.isBlank()) {
+                if (state.ptPanelOpen) {
+                    item(key = "pt-panel-empty-query") {
+                        PtMetadataSectionCard(
+                            state = state,
+                            onRetry = vm::searchPt,
+                            onDismiss = vm::dismissPtPanel,
+                            onOpenBridgeSettings = onOpenBridgeSettings,
+                        )
+                    }
+                }
                 if (recent.isNotEmpty()) {
                     item(key = "history-header") {
                         Row(
@@ -279,16 +324,12 @@ fun SearchScreen(
                         EmptyStateView(
                             icon = Icons.Default.Search,
                             title = "探索你的曲库",
-                            subtitle = if (state.bridgeConfigured) {
-                                "优先播放曲库最高音质；未找到时自动通过 fnOS Bridge 搜索无损资源。"
-                            } else {
-                                "支持简繁体自动匹配、中文子串与拼音首字母检索，并自动优选最高音质版本。"
-                            },
+                            subtitle = "本地缓存即时响应，服务器曲库异步补全；新导入自有曲目可点右上角「刷新曲库」，缺失曲目可手动点击「PT 搜索」查询元数据。",
                         )
                     }
                 }
             } else if (state.busy && !hasAnyLibraryResult) {
-                items(5, key = { "skel-$it" }) { SongRowSkeleton() }
+                items(4, key = { "skel-$it" }) { SongRowSkeleton() }
             }
 
             state.searchError?.let { err ->
@@ -305,36 +346,79 @@ fun SearchScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "曲库搜索连接失败：$err",
+                                "服务器搜索失败：$err",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                                 modifier = Modifier.weight(1f),
                             )
-                            TextButton(onClick = { vm.updateQuery(state.query) }) { Text("重试") }
+                            TextButton(onClick = { vm.runRecent(state.query) }) { Text("重试") }
                         }
                     }
                 }
             }
 
-            // Phase 1: Best-Quality Match Hero Card (when library has matching songs)
+            // Explicit manual PT Metadata Search Panel (shown ONLY when user clicked PT 搜索)
+            if (state.query.isNotBlank() && state.ptPanelOpen) {
+                item(key = "pt-metadata-panel") {
+                    PtMetadataSectionCard(
+                        state = state,
+                        onRetry = vm::searchPt,
+                        onDismiss = vm::dismissPtPanel,
+                        onOpenBridgeSettings = onOpenBridgeSettings,
+                    )
+                }
+                if (state.ptSearched && !state.ptBusy && state.ptError == null && state.ptResults.isNotEmpty()) {
+                    item(key = "sec-pt-results") {
+                        SectionHeader("PT 元数据结果 · 仅供参考（${state.ptResults.size}）")
+                    }
+                    if (state.ptResolvedAlbums.isNotEmpty()) {
+                        item(key = "pt-resolved-albums") {
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    "关联专辑：",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                )
+                                state.ptResolvedAlbums.forEach { albumHint ->
+                                    SmallBadge(
+                                        text = albumHint,
+                                        container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        content = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                        }
+                    }
+                    items(state.ptResults, key = { "pt-${it.uniqueKey}" }) { candidate ->
+                        PtMetadataCandidateCard(candidate = candidate)
+                    }
+                }
+            }
+
+            // Best-Quality Match Hero Card (when library has matching songs)
             if (state.rankedSongs.isNotEmpty()) {
                 val topGroup = state.rankedSongs.first()
                 item(key = "best-match-hero") {
                     BestLibraryMatchCard(
                         group = topGroup,
                         coverUrl = remember(topGroup.best.coverArt) { vm.coverUrl(topGroup.best.coverArt) },
-                        bridgeConfigured = state.bridgeConfigured,
-                        ptBusy = state.ptBusy,
                         onPlayBest = {
                             vm.playGroup(0)
                             onOpenNowPlaying()
                         },
-                        onSearchHigherPt = { vm.searchPt() },
                     )
                 }
             }
 
-            // Library Songs (ranked & deduplicated by quality)
+            // Library Songs (ranked & deduplicated by quality off-main)
             if (state.rankedSongs.isNotEmpty()) {
                 item(key = "sec-songs") {
                     SectionHeader("曲库歌曲 · 已按最高音质优选（${state.rankedSongs.size}）")
@@ -376,10 +460,11 @@ fun SearchScreen(
                 }
             }
 
-            // Library Albums
+            // Library Albums (shows local cached albums promptly, then merges remote albums)
             if (state.result.albums.isNotEmpty()) {
                 item(key = "sec-albums") {
-                    SectionHeader("曲库专辑（${state.result.albums.size}）")
+                    val suffix = if (state.remoteBusy) " · 正在查询服务器…" else ""
+                    SectionHeader("曲库专辑（${state.result.albums.size}）$suffix")
                 }
                 items(state.result.albums, key = { "al-${it.id}" }) { al ->
                     val cover = remember(al.coverArt) { vm.coverUrl(al.coverArt) }
@@ -440,159 +525,144 @@ fun SearchScreen(
                 }
             }
 
-            // Local-first empty state (or optional PT search when user explicitly enabled Bridge)
-            if (state.query.isNotBlank() && state.searched) {
-                if (!state.bridgeConfigured) {
-                    if (!hasAnyLibraryResult && state.searchError == null) {
-                        item(key = "no-results-local") {
-                            EmptyStateView(
-                                icon = Icons.Default.SearchOff,
-                                title = "曲库未找到「${state.query}」",
-                                subtitle = "若刚刚导入了新音乐，点击下方按钮可立即触发 Navidrome 扫库并刷新搜索结果。",
-                            )
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 24.dp),
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                FilledTonalButton(
-                                    onClick = vm::scanAndRefresh,
-                                    enabled = !state.scanning,
-                                    shape = RoundedCornerShape(12.dp),
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(if (state.scanning) "正在扫库刷新…" else "扫描并刷新曲库")
-                                }
-                            }
+            // No-match state: clearly shows BOTH Refresh (for newly added owned files) AND explicit PT 搜索
+            if (state.query.isNotBlank() && state.searched && !state.busy && !hasAnyLibraryResult && state.searchError == null) {
+                item(key = "no-results-local") {
+                    EmptyStateView(
+                        icon = Icons.Default.SearchOff,
+                        title = "曲库未找到「${state.query}」",
+                        subtitle = "若已将自有曲目放入服务器目录，可点击「刷新曲库」立即扫库；也可手动点击「PT 搜索」查询 fnOS PT 元数据（不会自动上传搜索词）。",
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    ) {
+                        FilledTonalButton(
+                            onClick = vm::scanAndRefresh,
+                            enabled = !state.scanning,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (state.scanning) "扫库中…" else "刷新曲库")
+                        }
+                        OutlinedButton(
+                            onClick = vm::searchPt,
+                            enabled = !state.ptBusy,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Default.CloudQueue, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("PT 搜索")
                         }
                     }
-                } else {
-                    // Bridge is configured
-                    if (!state.ptSearched && !state.ptBusy) {
-                        item(key = "pt-manual-trigger") {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                FilledTonalButton(
-                                    onClick = { vm.searchPt() },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("在 PT 站搜索「${state.query}」无损资源")
-                                }
-                            }
-                        }
-                    }
+                }
+            }
+        }
+    }
+}
 
-                    if (state.ptBusy) {
-                        item(key = "pt-loading") {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                            ) {
-                                Row(
-                                    Modifier.padding(16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(12.dp))
-                                    Text(
-                                        "正在通过 fnOS 搜索 DIC / M-Team / 52PT / 1PTBA…",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-                    }
+@Composable
+private fun PtMetadataSectionCard(
+    state: SearchState,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenBridgeSettings: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.CloudQueue,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "fnOS PT 元数据搜索",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "关闭", modifier = Modifier.size(16.dp))
+                }
+            }
 
-                    state.ptError?.let { err ->
-                        item(key = "pt-error") {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                            ) {
-                                Row(
-                                    Modifier.padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        err,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextButton(onClick = { vm.searchPt() }) { Text("重试") }
-                                }
-                            }
+            when {
+                !state.bridgeConfigured -> {
+                    Text(
+                        "可选的 fnOS PT 元数据服务当前未配置或未启用。此功能用于向你的 fnOS 服务查询缺失音乐元数据（并非手机离线下载），且仅在你手动点击「PT 搜索」时生效。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onOpenBridgeSettings,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("前往设置")
                         }
                     }
-
-                    if (state.ptSearched && !state.ptBusy && state.ptError == null) {
-                        if (state.ptResults.isEmpty()) {
-                            item(key = "pt-empty") {
-                                EmptyStateView(
-                                    icon = Icons.Default.SearchOff,
-                                    title = "PT 站点也未找到「${state.query}」",
-                                    subtitle = if (state.ptSiteErrors.isNotEmpty()) {
-                                        "部分站点异常：" + state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" }
-                                    } else {
-                                        "尝试输入「歌手 + 专辑名」或英文原名再搜索一次。"
-                                    },
-                                )
-                            }
-                        } else {
-                            item(key = "sec-pt-results") {
-                                SectionHeader("PT 无损资源 · 最高音质优先（${state.ptResults.size}）")
-                            }
-                            if (state.ptResolvedAlbums.isNotEmpty()) {
-                                item(key = "pt-resolved-albums") {
-                                    FlowRow(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Text(
-                                            "自动匹配专辑：",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(top = 3.dp),
-                                        )
-                                        state.ptResolvedAlbums.forEach { albumHint ->
-                                            SmallBadge(
-                                                text = albumHint,
-                                                container = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                content = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                    Spacer(Modifier.height(6.dp))
-                                }
-                            }
-                            items(state.ptResults, key = { "pt-${it.uniqueKey}" }) { candidate ->
-                                PtCandidateCard(
-                                    candidate = candidate,
-                                    submitting = state.submittingTorrentKey == candidate.uniqueKey,
-                                    onDownload = { vm.downloadFromPt(candidate) },
-                                )
-                            }
+                }
+                state.ptBusy -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "正在向已配置的 fnOS 服务查询「${state.query}」元数据…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                state.ptError != null -> {
+                    Text(
+                        state.ptError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = onRetry, shape = RoundedCornerShape(10.dp)) {
+                            Text("重试")
+                        }
+                        OutlinedButton(onClick = onOpenBridgeSettings, shape = RoundedCornerShape(10.dp)) {
+                            Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("检查设置")
                         }
                     }
+                }
+                state.ptSearched && state.ptResults.isEmpty() -> {
+                    val detail = if (state.ptSiteErrors.isNotEmpty()) {
+                        "未找到匹配元数据。站点返回异常：" + state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" }
+                    } else {
+                        "未找到「${state.query}」的 PT 元数据记录，可尝试改用「歌手 专辑名」重新搜索。"
+                    }
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                else -> {
+                    Text(
+                        "仅展示 PT 站返回的音频元数据（格式、体积、做种信息），不会触发任何下载操作。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -603,10 +673,7 @@ fun SearchScreen(
 private fun BestLibraryMatchCard(
     group: RankedSongGroup,
     coverUrl: String?,
-    bridgeConfigured: Boolean,
-    ptBusy: Boolean,
     onPlayBest: () -> Unit,
-    onSearchHigherPt: () -> Unit,
 ) {
     val song = group.best
     Surface(
@@ -670,28 +737,14 @@ private fun BestLibraryMatchCard(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onPlayBest,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("播放最高音质")
-                }
-                if (bridgeConfigured && !group.isLosslessOrBetter) {
-                    OutlinedButton(
-                        onClick = onSearchHigherPt,
-                        enabled = !ptBusy,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("搜 PT 升级无损")
-                    }
-                }
+            Button(
+                onClick = onPlayBest,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("播放最高音质")
             }
         }
     }
@@ -838,12 +891,14 @@ private fun AlternateSongRow(
     }
 }
 
+/**
+ * Metadata-only PT release card (shows format, quality, size, seeders, and status tags only;
+ * no download/acquisition button).
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PtCandidateCard(
+private fun PtMetadataCandidateCard(
     candidate: PtTorrentCandidate,
-    submitting: Boolean,
-    onDownload: () -> Unit,
 ) {
     val highlight = candidate.isRecommended
     Surface(
@@ -872,7 +927,7 @@ private fun PtCandidateCard(
             ) {
                 if (highlight) {
                     SmallBadge(
-                        text = "最佳音质推荐",
+                        text = "最高音质",
                         container = MaterialTheme.colorScheme.primary,
                         content = MaterialTheme.colorScheme.onPrimary,
                     )
@@ -917,7 +972,7 @@ private fun PtCandidateCard(
                             )
                             Spacer(Modifier.width(3.dp))
                             Text(
-                                candidate.couponNote ?: "使用 DIC 优惠券",
+                                candidate.couponNote ?: "支持优惠券",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -956,165 +1011,19 @@ private fun PtCandidateCard(
                 Text(
                     warningNote,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            val isCatalogOnlyItem = candidate.qualityBadge == "仅目录" ||
+                (candidate.sizeBytes <= 0L && candidate.seeders <= 0 && candidate.leechers <= 0)
+            if (!isCatalogOnlyItem) {
+                Spacer(Modifier.height(8.dp))
                 Text(
                     "${formatBytes(candidate.sizeBytes)} · 做种 ${candidate.seeders} · 下载 ${candidate.leechers}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
                 )
-                FilledTonalButton(
-                    onClick = onDownload,
-                    enabled = !submitting,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    if (submitting) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                    } else {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        when {
-                            submitting -> "推送中…"
-                            candidate.willUseCoupon -> "用券下载"
-                            else -> "下载到 fnOS"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DownloadJobCard(
-    job: PtDownloadJob,
-    playing: Boolean,
-    onPlay: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-    ) {
-        Column(Modifier.padding(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                SmallBadge(
-                    text = job.siteName,
-                    container = MaterialTheme.colorScheme.secondaryContainer,
-                    content = MaterialTheme.colorScheme.onSecondaryContainer,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    job.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "清除任务",
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-            }
-
-            job.couponNote?.takeIf { it.isNotBlank() }?.let { note ->
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    note,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-
-            Spacer(Modifier.height(6.dp))
-            when {
-                job.status == "failed" -> {
-                    Text(
-                        job.error ?: "下载失败",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                job.isPlayable -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            if (job.status == "ready") "已完成并入库，可直接播放" else "下载完成，点击尝试播放",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            onClick = onPlay,
-                            enabled = !playing,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            if (playing) {
-                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                            } else {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            Text("立即播放", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-                else -> {
-                    val pct = (job.progress.coerceIn(0f, 1f) * 100f).toInt()
-                    val statusLabel = when (job.status) {
-                        "importing" -> "正在硬链接导入曲库…"
-                        "scanning" -> "下载完成，Navidrome 扫库中…"
-                        "queued" -> "等待 fnOS qBittorrent 开始…"
-                        else -> {
-                            val speed = if (job.downloadSpeedBps > 0) " · ${formatBytes(job.downloadSpeedBps)}/s" else ""
-                            "fnOS qBittorrent 下载中 $pct%$speed"
-                        }
-                    }
-                    Text(
-                        statusLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    if (job.status == "downloading") {
-                        LinearProgressIndicator(
-                            progress = { job.progress.coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp),
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp),
-                        )
-                    }
-                }
             }
         }
     }

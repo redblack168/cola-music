@@ -75,9 +75,9 @@ interface SubsonicApi {
     @GET("rest/search3.view")
     suspend fun search3(
         @Query("query") query: String,
-        @Query("artistCount") artistCount: Int = 40,
-        @Query("albumCount") albumCount: Int = 60,
-        @Query("songCount") songCount: Int = 200,
+        @Query("artistCount") artistCount: Int = 30,
+        @Query("albumCount") albumCount: Int = 40,
+        @Query("songCount") songCount: Int = 100,
         @Query("musicFolderId") musicFolderId: String? = null,
     ): SubsonicEnvelope<Search3Response>
 

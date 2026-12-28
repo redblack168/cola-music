@@ -226,11 +226,11 @@ fun SettingsScreen(
             CardDivider()
             NavigationSettingRow(
                 icon = Icons.Default.CloudDownload,
-                title = "fnOS 云端搜歌与下载",
+                title = "fnOS Bridge（PT 元数据）",
                 subtitle = if (state.bridgeConfigured) {
-                    "已连接 · ${state.bridgeUrl ?: "fnOS Bridge"}"
+                    "已配置 · 点击查看或刷新在线状态"
                 } else {
-                    "搜索 DIC / M-Team / 52PT / 1PTBA 推送至 qBittorrent"
+                    "可选：导入私有配置，手动查询缺失音乐元数据"
                 },
                 onClick = onOpenBridge,
             )

@@ -13,7 +13,7 @@ data class BridgeConfig(
     val baseUrl: String = "",
     val apiKey: String = "",
     val enabled: Boolean = false,
-    val autoSearchPtWhenMissing: Boolean = true,
+    val autoSearchPtWhenMissing: Boolean = false,
     val useDicCoupon: Boolean = true,
 ) {
     val isConfigured: Boolean
@@ -57,7 +57,7 @@ class BridgeConfigStore @Inject constructor(
         baseUrl = prefs.getString(KEY_BASE_URL, "") ?: "",
         apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
         enabled = prefs.getBoolean(KEY_ENABLED, false),
-        autoSearchPtWhenMissing = prefs.getBoolean(KEY_AUTO_PT, true),
+        autoSearchPtWhenMissing = prefs.getBoolean(KEY_AUTO_PT, false),
         useDicCoupon = prefs.getBoolean(KEY_DIC_COUPON, true),
     )
 

@@ -1,5 +1,7 @@
 package com.colamusic.feature.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,10 +23,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,14 +36,13 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -49,7 +52,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,10 +72,36 @@ fun BridgeSettingsScreen(
     val state by vm.state.collectAsStateWithLifecycle()
     var showKey by remember { mutableStateOf(false) }
 
+    val pairingFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) vm.inspectPairingUri(uri)
+    }
+
+    // Host-only confirmation dialog (never displays API key)
+    state.pendingImport?.let { pending ->
+        AlertDialog(
+            onDismissRequest = vm::dismissPendingImport,
+            title = { Text("确认导入私有配置？") },
+            text = {
+                Text(
+                    "目标主机：${pending.displayHost}\n\n" +
+                        "确认后将加密保存至本机安全存储、启用 fnOS Bridge，并保持自动 PT 搜索关闭（仅手动点击「PT 搜索」时查询元数据），随后自动刷新在线状态。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = vm::confirmPendingImport) { Text("确认导入") }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissPendingImport) { Text("取消") }
+            },
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("fnOS 云端搜歌与下载", fontWeight = FontWeight.SemiBold) },
+                title = { Text("fnOS Bridge 设置", fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -112,14 +140,64 @@ fun BridgeSettingsScreen(
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        "连接你部署在飞牛 fnOS 上的 cola-bridge 服务。搜歌时曲库未命中或音质不足，可直接搜索 DIC / M-Team / 52PT / 1PTBA，安全使用 DIC 优惠券推送到 fnOS qBittorrent 默认目录，并在 Navidrome 扫库后直接播放。",
+                        "可选服务：连接你的 fnOS 私有 Bridge，用于在搜索页手动点击「PT 搜索」时查询缺失音乐元数据（非手机离线下载）。不会自动上传普通搜索词，所有配置均以加密形式保存在本机。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            // Connection config card
+            // Quick private JSON import card (no typing required)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "快速导入私有配置",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "通过系统文件选择器导入小型配对 JSON 文件（包含 baseUrl 与 apiKey），免去手动输入。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = {
+                            pairingFilePicker.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("导入私有配置")
+                    }
+                    state.importError?.let { err ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Manual connection config card
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -140,7 +218,7 @@ fun BridgeSettingsScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                "所有 PT 账号凭据仅保留在 fnOS 本地，不会存入手机",
+                                "关闭时不会发出任何 Bridge 请求；自动 PT 搜索始终关闭",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -166,7 +244,7 @@ fun BridgeSettingsScreen(
                         value = state.apiKey,
                         onValueChange = vm::setApiKey,
                         label = { Text("Bridge API Key") },
-                        placeholder = { Text("与 fnOS .env 中 BRIDGE_API_KEY 一致") },
+                        placeholder = { Text("与私有配置中的 apiKey 一致") },
                         singleLine = true,
                         visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
@@ -190,7 +268,7 @@ fun BridgeSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         FilledTonalButton(
-                            onClick = vm::testConnection,
+                            onClick = { vm.testConnection() },
                             enabled = !state.testing && state.baseUrl.isNotBlank() && state.apiKey.isNotBlank(),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
@@ -206,7 +284,7 @@ fun BridgeSettingsScreen(
                                 Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
                             }
                             Spacer(Modifier.width(6.dp))
-                            Text(if (state.testing) "检测中…" else "测试连接")
+                            Text(if (state.testing) "检测中…" else "刷新状态")
                         }
 
                         Button(
@@ -249,50 +327,7 @@ fun BridgeSettingsScreen(
                 }
             }
 
-            // Preferences card
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column {
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        headlineContent = { Text("曲库未找到时自动搜 PT") },
-                        supportingContent = { Text("在搜索页未命中歌曲时自动触发 DIC / M-Team / 52PT / 1PTBA 搜索") },
-                        trailingContent = {
-                            Switch(
-                                checked = state.autoSearchPtWhenMissing,
-                                onCheckedChange = vm::setAutoSearchPt,
-                            )
-                        },
-                        modifier = Modifier.clickable {
-                            vm.setAutoSearchPt(!state.autoSearchPtWhenMissing)
-                        },
-                    )
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                    )
-                    ListItem(
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        headlineContent = { Text("DIC 默认使用免费优惠券") },
-                        supportingContent = { Text("仅对非免费种子附加 usetoken=1，超限或无券时自动拦截保护分享率") },
-                        trailingContent = {
-                            Switch(
-                                checked = state.useDicCoupon,
-                                onCheckedChange = vm::setUseDicCoupon,
-                            )
-                        },
-                        modifier = Modifier.clickable {
-                            vm.setUseDicCoupon(!state.useDicCoupon)
-                        },
-                    )
-                }
-            }
-
-            // Live status panel after testing
+            // Live status panel after testing / import
             state.status?.let { status ->
                 BridgeLiveStatusCard(status)
             }
@@ -304,6 +339,9 @@ fun BridgeSettingsScreen(
 
 @Composable
 private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
+    val isReadOnlyCatalog = status.version.startsWith("catalog-only", ignoreCase = true) ||
+        (status.ok && !status.qbittorrentOk && !status.navidromeOk)
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -312,44 +350,72 @@ private fun BridgeLiveStatusCard(status: BridgeStatusResponse) {
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                "fnOS 服务在线状态",
+                "fnOS Bridge 状态",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
 
+            // 1. Bridge connection state — separate from site authorization and normal Navidrome login
             StatusRow(
-                label = "qBittorrent",
-                ok = status.qbittorrentOk,
+                label = if (status.ok) "Bridge 已连接" else "Bridge 未就绪",
+                ok = status.ok,
                 detail = buildString {
-                    if (status.qbittorrentOk) {
-                        append(status.qbittorrentVersion ?: "已连接")
-                        status.qbittorrentDefaultSavePath?.takeIf { it.isNotBlank() }?.let {
-                            append(" · 默认目录: $it")
-                        }
-                    } else {
-                        append("未连接，请检查 QBIT_URL 与账号密码")
+                    if (status.version.isNotBlank()) append("版本：${status.version}")
+                    if (isReadOnlyCatalog) {
+                        if (isNotEmpty()) append(" · ")
+                        append("只读元数据模式（独立于正常 Navidrome 曲库登录）")
                     }
-                },
-            )
-            StatusRow(
-                label = "Navidrome 自动扫库",
-                ok = status.navidromeOk,
-                detail = if (status.navidromeOk) "已连接，下载完成自动扫库并匹配歌曲" else "未配置或连接失败（可选）",
+                }.ifBlank { if (status.ok) "服务在线" else "服务响应异常" },
             )
 
-            if (status.sites.isNotEmpty()) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            if (!isReadOnlyCatalog && (status.qbittorrentOk || status.navidromeOk)) {
+                if (status.qbittorrentOk) {
+                    StatusRow(
+                        label = "qBittorrent",
+                        ok = true,
+                        detail = buildString {
+                            append(status.qbittorrentVersion ?: "已连接")
+                            status.qbittorrentDefaultSavePath?.takeIf { it.isNotBlank() }?.let {
+                                append(" · 默认目录: $it")
+                            }
+                        },
+                    )
+                }
+                if (status.navidromeOk) {
+                    StatusRow(
+                        label = "Bridge Navidrome 扫库",
+                        ok = true,
+                        detail = "已连接",
+                    )
+                }
+            }
+
+            // 2. Site authorization state — displayed separately from Bridge connectivity
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            Text(
+                "站点授权状态（独立于 Bridge 连接与 Navidrome 登录）",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (status.sites.isEmpty()) {
                 Text(
-                    "PT 站点状态",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
+                    "当前未返回已配置的 PT 站点。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            } else {
                 status.sites.forEach { site ->
                     StatusRow(
                         label = site.name,
                         ok = site.enabled && site.ok,
                         muted = !site.enabled,
-                        detail = site.message.ifBlank { if (site.enabled) "正常" else "未启用" },
+                        detail = site.message.ifBlank {
+                            when {
+                                !site.enabled -> "未启用"
+                                site.ok -> "授权正常"
+                                else -> "未授权或缺少站点凭据"
+                            }
+                        },
                     )
                 }
             }

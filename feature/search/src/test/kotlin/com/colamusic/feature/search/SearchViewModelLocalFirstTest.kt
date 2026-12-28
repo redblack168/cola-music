@@ -14,6 +14,8 @@ import com.colamusic.core.network.MusicServerRepository
 import com.colamusic.core.network.bridge.BridgeClient
 import com.colamusic.core.network.bridge.BridgeConfig
 import com.colamusic.core.network.bridge.BridgeConfigStore
+import com.colamusic.core.network.bridge.PtSearchResponse
+import com.colamusic.core.network.bridge.PtTorrentCandidate
 import com.colamusic.core.player.PlayerController
 import com.colamusic.core.player.StreamPolicy
 import io.mockk.Called
@@ -24,16 +26,20 @@ import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -94,27 +100,34 @@ class SearchViewModelLocalFirstTest {
         streamPolicy = streamPolicy,
         bridgeClient = bridgeClient,
         bridgeConfigStore = bridgeConfigStore,
+        ioDispatcher = testDispatcher,
+        defaultDispatcher = testDispatcher,
+    )
+
+    private fun cachedAlbum(id: String, name: String, artist: String) = CachedAlbumEntity(
+        id = id,
+        name = name,
+        nameNormalized = name.lowercase(),
+        artist = artist,
+        artistId = "art-1",
+        artistNormalized = artist.lowercase(),
+        year = 2003,
+        coverArt = null,
+        songCount = 10,
+        duration = 2400,
+        starred = false,
+        updatedAtMs = 1L,
     )
 
     @Test
-    fun localSearchHandlesChineseTraditionalSimplifiedSubstringAndPlaysBestQualityWithZeroBridgeCalls() = runTest(testDispatcher) {
-        val folder1Mp3 = Song(
-            id = "f1-mp3",
+    fun slowBackendShowsLocalCachedAlbumsImmediatelyBeforeRemoteCompletes() = runTest(testDispatcher) {
+        val localHit = cachedAlbum("alb-local", "叶惠美", "周杰伦")
+        val remoteSong = Song(
+            id = "s-flac",
             title = "晴天",
             album = "叶惠美",
-            albumId = "alb-1",
+            albumId = "alb-local",
             artist = "周杰伦",
-            artistId = "art-1",
-            duration = 269,
-            bitRate = 320,
-            suffix = "mp3",
-        )
-        val folder2Flac = Song(
-            id = "f2-flac",
-            title = "晴天",
-            album = "葉惠美",
-            albumId = "alb-2",
-            artist = "周杰倫",
             artistId = "art-1",
             duration = 269,
             bitRate = 2800,
@@ -122,48 +135,186 @@ class SearchViewModelLocalFirstTest {
             bitDepth = 24,
             suffix = "flac",
         )
-        val cachedChineseAlbum = CachedAlbumEntity(
-            id = "alb-cached",
-            name = "叶惠美",
-            nameNormalized = "叶惠美",
-            artist = "周杰伦",
-            artistId = "art-1",
-            artistNormalized = "周杰伦",
-            year = 2003,
-            coverArt = null,
-            songCount = 11,
-            duration = 2600,
-            starred = false,
-            updatedAtMs = 1L,
-        )
-
-        coEvery { repo.search("葉惠美") } returns Outcome.Success(SearchResult.Empty)
-        coEvery { repo.search("叶惠美") } returns Outcome.Success(
-            SearchResult(artists = emptyList(), albums = emptyList(), songs = listOf(folder1Mp3, folder2Flac))
-        )
-        coEvery { cachedAlbumDao.searchNormalized("叶惠美") } returns listOf(cachedChineseAlbum)
+        coEvery { cachedAlbumDao.searchNormalized("叶惠美") } returns listOf(localHit)
+        coEvery { repo.search("叶惠美") } coAnswers {
+            delay(3_000L) // Simulate slow remote Navidrome response
+            Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(remoteSong)))
+        }
 
         val vm = createVm()
-        vm.updateQuery("葉惠美")
-        advanceTimeBy(300)
+        vm.updateQuery("叶惠美")
+
+        // Local cache must show immediately (at t=0, BEFORE the 250ms remote debounce!)
+        runCurrent()
+        assertFalse(vm.state.value.localBusy)
+        assertTrue(vm.state.value.remoteBusy)
+        assertEquals(listOf("alb-local"), vm.state.value.result.albums.map { it.id })
+        assertTrue(vm.state.value.rankedSongs.isEmpty())
+
+        // Remote still pending at t=1000ms -> cached albums stay visible
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertTrue(vm.state.value.remoteBusy)
+        assertEquals(listOf("alb-local"), vm.state.value.result.albums.map { it.id })
+
+        // Remote completes -> Navidrome songs appear and local albums stay merged
+        advanceUntilIdle()
+        assertFalse(vm.state.value.remoteBusy)
+        assertTrue(vm.state.value.searched)
+        assertEquals(listOf("s-flac"), vm.state.value.rankedSongs.map { it.best.id })
+        assertEquals(listOf("alb-local"), vm.state.value.result.albums.map { it.id })
+        coVerify(exactly = 1) { repo.search("叶惠美") }
+        verify { bridgeClient wasNot Called }
+    }
+
+    @Test
+    fun staleSlowQueryCannotOverwriteNewerFastQuery() = runTest(testDispatcher) {
+        val staleSong = Song(id = "stale-1", title = "旧结果", album = null, albumId = null, artist = "周杰伦", artistId = null, duration = 200, suffix = "mp3", bitRate = 320)
+        val freshSong = Song(id = "fresh-1", title = "富士山下", album = null, albumId = null, artist = "陈奕迅", artistId = null, duration = 259, suffix = "flac", bitDepth = 16, sampleRate = 44_100)
+
+        coEvery { repo.search("周杰伦") } coAnswers {
+            delay(2_000L)
+            Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(staleSong)))
+        }
+        coEvery { repo.search("陈奕迅") } coAnswers {
+            delay(50L)
+            Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(freshSong)))
+        }
+
+        val vm = createVm()
+        // Query 1 starts and fires remote search after debounce
+        vm.updateQuery("周杰伦")
+        advanceTimeBy(300L)
+        runCurrent()
+
+        // While Query 1 is still in-flight, user switches to Query 2
+        vm.updateQuery("陈奕迅")
         advanceUntilIdle()
 
-        val st = vm.state.value
-        assertFalse(st.bridgeConfigured)
-        assertTrue(st.searched)
-        // Duplicate track across Folder 1 and Folder 2 collapsed; 24-bit FLAC chosen as best
-        assertEquals(1, st.rankedSongs.size)
-        assertEquals("f2-flac", st.rankedSongs[0].best.id)
-        assertEquals("Hi-Res 24/96k", st.rankedSongs[0].badge)
-        // Local Chinese album substring match merged cleanly
-        assertEquals(listOf("alb-cached"), st.result.albums.map { it.id })
+        assertEquals("陈奕迅", vm.state.value.query)
+        assertEquals(listOf("fresh-1"), vm.state.value.rankedSongs.map { it.best.id })
+        assertFalse(vm.state.value.busy)
+    }
 
-        // Playing group 0 sends the highest-quality track straight to PlayerController
-        vm.playGroup(0)
-        verify { controller.playQueue(listOf(folder2Flac), 0) }
+    @Test
+    fun remoteDebounceTrimsRedundantSearchesAndBlankCancelsCleanly() = runTest(testDispatcher) {
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
 
-        // Zero bridge calls when bridge is not configured
+        val vm = createVm()
+        vm.updateQuery("周")
+        advanceTimeBy(100L)
+        vm.updateQuery("周杰")
+        advanceTimeBy(100L)
+        vm.updateQuery("周杰伦")
+        advanceUntilIdle()
+
+        // Only ONE remote call fired (the final settled query)
+        coVerify(exactly = 0) { repo.search("周") }
+        coVerify(exactly = 0) { repo.search("周杰") }
+        coVerify(exactly = 1) { repo.search("周杰伦") }
+
+        // Clearing query cancels cleanly and resets state
+        vm.updateQuery("")
+        runCurrent()
+        assertFalse(vm.state.value.busy)
+        assertFalse(vm.state.value.searched)
+        assertTrue(vm.state.value.rankedSongs.isEmpty())
+    }
+
+    @Test
+    fun remoteFailureSurfacesErrorWhilePreservingLocalCachedAlbums() = runTest(testDispatcher) {
+        coEvery { cachedAlbumDao.searchNormalized("范特西") } returns listOf(cachedAlbum("alb-ftx", "范特西", "周杰伦"))
+        coEvery { repo.search("范特西") } returns Outcome.Failure(RuntimeException("timeout"), "网络超时")
+
+        val vm = createVm()
+        vm.updateQuery("范特西")
+        advanceUntilIdle()
+
+        assertEquals("网络超时", vm.state.value.searchError)
+        assertEquals(listOf("alb-ftx"), vm.state.value.result.albums.map { it.id })
+        assertTrue(vm.state.value.searched)
+        assertFalse(vm.state.value.busy)
+    }
+
+    @Test
+    fun neverAutoSharesQueriesWithPtEvenWhenBridgeConfiguredAndOnlyRunsOnExplicitClick() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig(
+            baseUrl = "http://nas.local:8765",
+            apiKey = "test-key",
+            enabled = true,
+            autoSearchPtWhenMissing = true, // Even if flag were true, SearchViewModel must never auto-share
+        )
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { repo.search("未收录曲目") } returns Outcome.Success(SearchResult.Empty)
+        coEvery { bridgeClient.search("未收录曲目") } returns Outcome.Success(
+            PtSearchResponse(
+                query = "未收录曲目",
+                results = listOf(
+                    PtTorrentCandidate(
+                        siteId = "dic",
+                        siteName = "DIC Music",
+                        torrentId = "901",
+                        title = "未收录专辑 FLAC",
+                        qualityBadge = "FLAC 16/44.1k",
+                    )
+                ),
+            )
+        )
+
+        val vm = createVm()
+        vm.updateQuery("未收录曲目")
+        advanceUntilIdle()
+
+        // Library returned empty, yet PT was NEVER auto-queried!
+        assertTrue(vm.state.value.searched)
+        assertFalse(vm.state.value.ptPanelOpen)
         verify { bridgeClient wasNot Called }
+
+        // User explicitly clicks PT 搜索 -> metadata search runs
+        vm.searchPt()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.ptPanelOpen)
+        assertTrue(vm.state.value.ptSearched)
+        assertEquals(1, vm.state.value.ptResults.size)
+        coVerify(exactly = 1) { bridgeClient.search("未收录曲目") }
+    }
+
+    @Test
+    fun explicitPtClickWhenUnconfiguredOpensStatusPanelWithZeroNetworkCalls() = runTest(testDispatcher) {
+        val vm = createVm()
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+
+        vm.searchPt()
+        runCurrent()
+        assertTrue(vm.state.value.ptPanelOpen)
+        assertFalse(vm.state.value.bridgeConfigured)
+        assertNull(vm.state.value.ptError)
+        verify { bridgeClient wasNot Called }
+    }
+
+    @Test
+    fun largeLibraryRankingDeduplicatesOffMainAndPlaysHighestQuality() = runTest(testDispatcher) {
+        val songs = buildList {
+            add(Song("f1-mp3", "晴天", "叶惠美", "alb-1", "周杰伦", "art-1", duration = 269, bitRate = 320, suffix = "mp3"))
+            add(Song("f2-flac", "晴天", "葉惠美", "alb-2", "周杰倫", "art-1", duration = 269, bitRate = 2800, sampleRate = 96_000, bitDepth = 24, suffix = "flac"))
+            for (i in 1..198) {
+                add(Song("s-$i", "歌曲 $i", "专辑 $i", "alb-$i", "歌手 $i", "art-$i", duration = 200, bitRate = 1000, suffix = "flac"))
+            }
+        }
+        coEvery { repo.search("晴天") } returns Outcome.Success(SearchResult(emptyList(), emptyList(), songs))
+
+        val vm = createVm()
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+
+        assertEquals(199, vm.state.value.rankedSongs.size)
+        assertEquals("f2-flac", vm.state.value.rankedSongs[0].best.id)
+        assertEquals("Hi-Res 24/96k", vm.state.value.rankedSongs[0].badge)
+
+        vm.playGroup(0)
+        verify { controller.playQueue(match { it.first().id == "f2-flac" && it.size == 199 }, 0) }
     }
 
     @Test
@@ -182,22 +333,19 @@ class SearchViewModelLocalFirstTest {
             suffix = "flac",
         )
 
-        // First search before user imports -> empty; second search after import + scan -> found!
         coEvery { repo.search("青花瓷") } returnsMany listOf(
             Outcome.Success(SearchResult.Empty),
             Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(importedSong))),
         )
         coEvery { repo.triggerScan() } returns Outcome.Success(
-            LibraryScanStatus(scanning = false, count = 512, supported = true)
+            LibraryScanStatus(scanning = false, count = 24_512, supported = true)
         )
 
         val vm = createVm()
         vm.updateQuery("青花瓷")
-        advanceTimeBy(300)
         advanceUntilIdle()
         assertTrue(vm.state.value.rankedSongs.isEmpty())
 
-        // User imports track on NAS and taps Scan & Refresh in Cola Music
         vm.scanAndRefresh()
         advanceUntilIdle()
 
@@ -205,6 +353,7 @@ class SearchViewModelLocalFirstTest {
         verify(exactly = 1) { syncTrigger.syncNow(replaceExisting = true) }
         assertEquals(listOf("new-import-1"), vm.state.value.rankedSongs.map { it.best.id })
         assertFalse(vm.state.value.scanning)
+        assertNotNull(vm.state.value.actionBanner)
         verify { bridgeClient wasNot Called }
     }
 }
