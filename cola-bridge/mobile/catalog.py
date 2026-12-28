@@ -148,6 +148,10 @@ class Catalog(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type','application/json; charset=utf-8')
         self.send_header('Content-Length',str(len(raw)))
+        # This HTTP/1.0 handler serves one request per socket. OkHttp shares
+        # its pool across reads and writes and must retire this socket before
+        # the next confirmation, which deliberately has retries disabled.
+        self.send_header('Connection','close')
         self.send_header('Cache-Control','no-store')
         self.end_headers()
         self.wfile.write(raw)

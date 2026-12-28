@@ -48,7 +48,8 @@ class PhoneProtocol(TestCase):
 
     def call(self, path, data=None, confirm=True, key="fixture", mime="application/json", origin=False):
         method = "GET" if data is None else "POST"
-        lines = [f"{method} /api/v1/{path} HTTP/1.1", "Host: fixture", f"X-Bridge-Key: {key}",
+        lines = [f"{method} /api/v1/{path} HTTP/1.1", "Host: fixture", "Connection: Keep-Alive",
+                 f"X-Bridge-Key: {key}",
                  f"Content-Type: {mime}", f"Content-Length: {len(data or b'')}"]
         if confirm:
             lines.append("X-Cola-Confirm: 1")
@@ -58,7 +59,22 @@ class PhoneProtocol(TestCase):
         catalog.Catalog(wire, ("127.0.0.1", 6789), None)
         response = HTTPResponse(Socket(bytes(wire.output)))
         response.begin()
-        return response.status, json.loads(response.read())
+        # OkHttp requires explicit retirement even on HTTP/1.0. Exercise
+        # successful reads, confirmed writes and error responses alike.
+        self.assertEqual(response.getheader("Connection"), "close")
+        payload = response.read()
+        self.assertEqual(int(response.getheader("Content-Length")), len(payload))
+        return response.status, json.loads(payload)
+
+    def test_bulk_confirmation_after_search_and_job_refresh(self):
+        with patch("options.approved_metainfo", return_value=sample()):
+            tokens = [self.call("search?q=fixture")[1]["results"][0]["selection_id"]
+                      for _ in range(3)]
+            for token in tokens:
+                self.assertEqual(self.call("cola/jobs")[0], 200)
+                data = json.dumps({"selection_id": token}).encode()
+                self.assertEqual(self.call("cola/select", data)[0], 202)
+            self.assertEqual(self.queue.submit.call_count, 3)
 
     def test_capabilities_selection_and_duplicate(self):
         status, caps = self.call("status")
