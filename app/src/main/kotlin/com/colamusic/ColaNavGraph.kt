@@ -50,6 +50,7 @@ import com.colamusic.feature.library.LibraryScreen
 import com.colamusic.feature.library.PlaylistDetailScreen
 import com.colamusic.feature.player.NowPlayingScreen
 import com.colamusic.feature.search.SearchScreen
+import com.colamusic.feature.settings.BridgeSettingsScreen
 import com.colamusic.feature.settings.DiagnosticsScreen
 import com.colamusic.feature.settings.SettingsScreen
 import com.colamusic.ui.LanguagePickerScreen
@@ -70,6 +71,7 @@ object Routes {
     const val Downloads = "downloads"
     const val Theme = "theme"
     const val Language = "language"
+    const val Bridge = "bridge"
     const val Album = "album/{albumId}"
     const val Artist = "artist/{artistId}?name={name}"
     const val Playlist = "playlist/{playlistId}"
@@ -176,6 +178,7 @@ fun ColaNavGraph(
                         onOpenNowPlaying = { nav.navigate(Routes.NowPlaying) },
                         onAlbumClick = { nav.navigate(Routes.album(it.id)) },
                         onArtistClick = { nav.navigate(Routes.artist(it.id, it.name)) },
+                        onOpenBridgeSettings = { nav.navigate(Routes.Bridge) },
                     )
                 }
                 composable(Routes.Settings) {
@@ -185,6 +188,7 @@ fun ColaNavGraph(
                         onOpenDownloads = { nav.navigate(Routes.Downloads) },
                         onOpenTheme = { nav.navigate(Routes.Theme) },
                         onOpenLanguage = { nav.navigate(Routes.Language) },
+                        onOpenBridge = { nav.navigate(Routes.Bridge) },
                         onCheckForUpdate = { checkUpdate.value = true },
                         allowInAppUpdate = BuildConfig.IN_APP_UPDATER,
                     )
@@ -203,6 +207,9 @@ fun ColaNavGraph(
                 }
                 composable(Routes.Language) {
                     LanguagePickerScreen(onBack = { nav.popBackStack() })
+                }
+                composable(Routes.Bridge) {
+                    BridgeSettingsScreen(onBack = { nav.popBackStack() })
                 }
                 composable(Routes.NowPlaying) {
                     NowPlayingScreen(

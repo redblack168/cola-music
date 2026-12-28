@@ -8,6 +8,7 @@ import com.colamusic.core.network.ActiveServerPreferences
 import com.colamusic.core.network.MusicServerRepository
 import com.colamusic.core.network.ServerType
 import com.colamusic.core.network.SessionStore
+import com.colamusic.core.network.bridge.BridgeConfigStore
 import com.colamusic.core.network.emby.EmbySessionStore
 import com.colamusic.core.network.plex.PlexSessionStore
 import com.colamusic.core.player.LyricNotificationPreferences
@@ -29,6 +30,7 @@ class SettingsViewModel @Inject constructor(
     embySessionStore: EmbySessionStore,
     plexSessionStore: PlexSessionStore,
     activeServer: ActiveServerPreferences,
+    bridgeConfigStore: BridgeConfigStore,
     private val repo: MusicServerRepository,
     private val prefs: PlayerPreferences,
     private val lyricsPrefs: LyricsPreferences,
@@ -47,6 +49,14 @@ class SettingsViewModel @Inject constructor(
         lyricsPrefs.neteaseEnabled.onEach { v -> _state.update { it.copy(lyricsNetease = v) } }.launchIn(viewModelScope)
         lyricsPrefs.qqEnabled.onEach { v -> _state.update { it.copy(lyricsQQ = v) } }.launchIn(viewModelScope)
         lyricNotifPrefs.enabled.onEach { v -> _state.update { it.copy(lyricsInNotification = v) } }.launchIn(viewModelScope)
+        bridgeConfigStore.config.onEach { cfg ->
+            _state.update {
+                it.copy(
+                    bridgeConfigured = cfg.isConfigured,
+                    bridgeUrl = cfg.baseUrl.takeIf { u -> u.isNotBlank() },
+                )
+            }
+        }.launchIn(viewModelScope)
 
         combine(
             activeServer.active,
@@ -99,4 +109,6 @@ data class SettingsState(
     val lyricsInNotification: Boolean = false,
     val serverUrl: String? = null,
     val username: String? = null,
+    val bridgeConfigured: Boolean = false,
+    val bridgeUrl: String? = null,
 )

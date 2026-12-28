@@ -4,6 +4,7 @@
         <exclude domain="sharedpref" path="cola_session.xml"/>
         <exclude domain="sharedpref" path="cola_emby_session.xml"/>
         <exclude domain="sharedpref" path="cola_plex_session.xml"/>
+        <exclude domain="sharedpref" path="cola_bridge_config.xml"/>
         <exclude domain="file" path="lyrics/"/>
         <exclude domain="file" path="music/"/>
     </cloud-backup>
@@ -11,6 +12,7 @@
         <exclude domain="sharedpref" path="cola_session.xml"/>
         <exclude domain="sharedpref" path="cola_emby_session.xml"/>
         <exclude domain="sharedpref" path="cola_plex_session.xml"/>
+        <exclude domain="sharedpref" path="cola_bridge_config.xml"/>
         <exclude domain="file" path="lyrics/"/>
         <exclude domain="file" path="music/"/>
     </device-transfer>

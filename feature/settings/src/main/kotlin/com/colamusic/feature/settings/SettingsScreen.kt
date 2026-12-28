@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -66,6 +67,7 @@ fun SettingsScreen(
     onOpenDownloads: () -> Unit,
     onOpenTheme: () -> Unit,
     onOpenLanguage: () -> Unit,
+    onOpenBridge: () -> Unit = {},
     onCheckForUpdate: () -> Unit = {},
     allowInAppUpdate: Boolean = true,
     vm: SettingsViewModel = hiltViewModel(),
@@ -220,6 +222,17 @@ fun SettingsScreen(
                 title = "离线下载管理",
                 subtitle = "查看已下载歌曲与存储上限",
                 onClick = onOpenDownloads,
+            )
+            CardDivider()
+            NavigationSettingRow(
+                icon = Icons.Default.CloudDownload,
+                title = "fnOS 云端搜歌与下载",
+                subtitle = if (state.bridgeConfigured) {
+                    "已连接 · ${state.bridgeUrl ?: "fnOS Bridge"}"
+                } else {
+                    "搜索 DIC / M-Team / 52PT / 1PTBA 推送至 qBittorrent"
+                },
+                onClick = onOpenBridge,
             )
         }
 

@@ -40,6 +40,7 @@ object NetworkModule {
             redactHeader("X-Plex-Token")
             redactHeader("X-Emby-Token")
             redactHeader("X-Emby-Authorization")
+            redactHeader("X-Bridge-Key")
         }
 
     @Provides @Singleton

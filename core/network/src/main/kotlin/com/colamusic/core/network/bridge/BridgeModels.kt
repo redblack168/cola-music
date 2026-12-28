@@ -1,0 +1,113 @@
+package com.colamusic.core.network.bridge
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class BridgeSiteStatus(
+    val id: String,
+    val name: String,
+    val enabled: Boolean = false,
+    val ok: Boolean = false,
+    val message: String = "",
+    @SerialName("fl_tokens") val flTokens: Int? = null,
+)
+
+@Serializable
+data class BridgeStatusResponse(
+    val ok: Boolean = false,
+    val version: String = "",
+    @SerialName("qbittorrent_ok") val qbittorrentOk: Boolean = false,
+    @SerialName("qbittorrent_version") val qbittorrentVersion: String? = null,
+    @SerialName("qbittorrent_default_save_path") val qbittorrentDefaultSavePath: String? = null,
+    @SerialName("navidrome_ok") val navidromeOk: Boolean = false,
+    val sites: List<BridgeSiteStatus> = emptyList(),
+)
+
+@Serializable
+data class PtTorrentCandidate(
+    @SerialName("site_id") val siteId: String,
+    @SerialName("site_name") val siteName: String,
+    @SerialName("torrent_id") val torrentId: String,
+    val title: String,
+    val subtitle: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val year: Int? = null,
+    val format: String = "AUDIO",
+    val encoding: String = "",
+    val media: String? = null,
+    @SerialName("quality_badge") val qualityBadge: String = "音频",
+    @SerialName("quality_tier") val qualityTier: String = "standard",
+    @SerialName("is_split_tracks") val isSplitTracks: Boolean? = null,
+    @SerialName("quality_score") val qualityScore: Int = 0,
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    val seeders: Int = 0,
+    val leechers: Int = 0,
+    @SerialName("is_freeleech") val isFreeleech: Boolean = false,
+    @SerialName("will_use_coupon") val willUseCoupon: Boolean = false,
+    @SerialName("coupon_note") val couponNote: String? = null,
+    @SerialName("download_hint") val downloadHint: String? = null,
+    @SerialName("details_url") val detailsUrl: String? = null,
+    @SerialName("is_recommended") val isRecommended: Boolean = false,
+) {
+    val uniqueKey: String get() = "$siteId:$torrentId"
+}
+
+@Serializable
+data class PtSearchResponse(
+    val query: String = "",
+    @SerialName("resolved_albums") val resolvedAlbums: List<String> = emptyList(),
+    val recommended: PtTorrentCandidate? = null,
+    val results: List<PtTorrentCandidate> = emptyList(),
+    @SerialName("site_errors") val siteErrors: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class PtDownloadRequest(
+    @SerialName("site_id") val siteId: String,
+    @SerialName("torrent_id") val torrentId: String,
+    val title: String,
+    val query: String = "",
+    val artist: String? = null,
+    val album: String? = null,
+    @SerialName("use_coupon") val useCoupon: Boolean = true,
+    @SerialName("download_hint") val downloadHint: String? = null,
+)
+
+@Serializable
+data class PtDownloadJob(
+    @SerialName("job_id") val jobId: String,
+    @SerialName("site_id") val siteId: String,
+    @SerialName("site_name") val siteName: String,
+    @SerialName("torrent_id") val torrentId: String,
+    @SerialName("torrent_hash") val torrentHash: String? = null,
+    val title: String,
+    val query: String = "",
+    val artist: String? = null,
+    val album: String? = null,
+    @SerialName("used_coupon") val usedCoupon: Boolean = false,
+    @SerialName("coupon_note") val couponNote: String? = null,
+    val status: String = "queued",
+    val progress: Float = 0f,
+    @SerialName("download_speed_bps") val downloadSpeedBps: Long = 0L,
+    @SerialName("eta_seconds") val etaSeconds: Int = -1,
+    @SerialName("save_path") val savePath: String? = null,
+    @SerialName("navidrome_song_id") val navidromeSongId: String? = null,
+    @SerialName("navidrome_album_id") val navidromeAlbumId: String? = null,
+    @SerialName("navidrome_match_title") val navidromeMatchTitle: String? = null,
+    val error: String? = null,
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L,
+) {
+    val isActive: Boolean
+        get() = status == "queued" || status == "downloading" || status == "importing" || status == "scanning"
+
+    val isPlayable: Boolean
+        get() = status == "ready" || status == "completed"
+}
+
+@Serializable
+internal data class BridgeErrorBody(
+    val detail: String? = null,
+)

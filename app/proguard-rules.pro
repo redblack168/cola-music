@@ -2,6 +2,7 @@
 -keep class com.colamusic.core.network.dto.** { *; }
 -keep class com.colamusic.core.network.emby.** { *; }
 -keep class com.colamusic.core.network.plex.** { *; }
+-keep class com.colamusic.core.network.bridge.** { *; }
 -keep class com.colamusic.core.lyrics.provider.** { *; }
 -keep class com.colamusic.core.model.** { *; }
 

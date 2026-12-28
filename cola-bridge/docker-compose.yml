@@ -1,0 +1,20 @@
+services:
+  cola-bridge:
+    build: .
+    container_name: cola-bridge
+    restart: unless-stopped
+    # Lightweight footprint (~40-60MB RAM idle) for fnOS NAS
+    mem_limit: 192m
+    cpus: 0.5
+    # Using host network on fnOS lets cola-bridge talk directly to local qBittorrent & Navidrome
+    # on 127.0.0.1 without extra bridge routing. Switch to `ports: ["8765:8765"]` if preferred.
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/data
+    volumes:
+      - ./data:/data
+      # Only needed if you set HARDLINK_TARGET_DIR in .env:
+      # - /vol1/1000/downloads:/vol1/1000/downloads
+      # - /vol1/1000/music:/vol1/1000/music
