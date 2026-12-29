@@ -289,13 +289,23 @@ class SearchViewModel @Inject constructor(
             is Outcome.Success -> {
                 capabilitiesLoaded = true
                 val st = statusOut.value
-                val siteMap = st.sites.associateBy { it.id.trim().lowercase() }
-                val dicSite = siteMap["dic"]
+                val siteMap = LinkedHashMap<String, BridgeSiteStatus>(st.sites.size)
+                for (site in st.sites) {
+                    val normId = SourceFilter.normalizeSiteId(site.id) ?: continue
+                    val existing = siteMap[normId]
+                    val cleanName = SourceFilter.resolveDisplayName(normId, site.name)
+                    if (existing == null) {
+                        siteMap[normId] = site.copy(id = normId, name = cleanName)
+                    } else if (existing.name == normId && cleanName != normId) {
+                        siteMap[normId] = existing.copy(name = cleanName)
+                    }
+                }
+                val dicSite = siteMap[SourceFilter.DIC_ID]
                 val dicPhoneOnly = dicSite?.isPhoneOnly == true
                 val dicFailed = dicSite != null && !dicSite.ok && !dicPhoneOnly
-                val mteamFailed = siteMap["mteam"]?.let { !it.ok && !it.isPhoneOnly } ?: false
+                val mteamFailed = siteMap[SourceFilter.MTEAM_ID]?.let { !it.ok && !it.isPhoneOnly } ?: false
                 _state.update { cur ->
-                    cur.copy(
+                    val updated = cur.copy(
                         bridgeManualImport = st.manualImport,
                         bridgeSelectedDownload = st.selectedDownload,
                         bridgeMusicDestination = st.resolvedMusicDestination,
@@ -304,6 +314,12 @@ class SearchViewModel @Inject constructor(
                         bridgeDicPhoneOnly = dicPhoneOnly,
                         bridgeDicAuthFailed = dicFailed,
                         bridgeMteamAuthFailed = mteamFailed,
+                    )
+                    updated.copy(
+                        selectedSourceFilter = reconcileSelectedFilter(
+                            current = updated.selectedSourceFilter,
+                            available = updated.availableSourceFilters,
+                        ),
                     )
                 }
             }
@@ -314,7 +330,7 @@ class SearchViewModel @Inject constructor(
     }
 
     /**
-     * Explicit user-triggered extended search (one network call serves all four providers).
+     * Explicit user-triggered extended search (one network call serves all configured providers).
      * Preserves server rank; reconciles stale `selection_id` tokens across global and per-site
      * results without duplicating, and preselects the best compatible lossless/high bit depth
      * release from global results. Records history deliberately only if no history delete/clear
@@ -392,7 +408,7 @@ class SearchViewModel @Inject constructor(
                         } else {
                             cur.selectedQueue
                         }
-                        cur.copy(
+                        val updated = cur.copy(
                             ptBusy = false,
                             ptSearched = true,
                             ptResults = data.results, // Preserve server rank strictly
@@ -402,6 +418,12 @@ class SearchViewModel @Inject constructor(
                             ptSiteErrors = data.siteErrors,
                             ptError = null,
                             selectedQueue = nextQueue,
+                        )
+                        updated.copy(
+                            selectedSourceFilter = reconcileSelectedFilter(
+                                current = updated.selectedSourceFilter,
+                                available = updated.availableSourceFilters,
+                            ),
                         )
                     }
                     val hasAnyProviderHit = data.results.isNotEmpty() || resolvedPerSite.values.any { it.isNotEmpty() }
@@ -424,7 +446,10 @@ class SearchViewModel @Inject constructor(
 
     /** Switches provider tab locally with ZERO network calls and NEVER auto-queues another release. */
     fun selectSourceFilter(filter: SourceFilter) {
-        _state.update { it.copy(selectedSourceFilter = filter, ptShowAllResults = false) }
+        _state.update { cur ->
+            val resolved = reconcileSelectedFilter(filter, cur.availableSourceFilters)
+            cur.copy(selectedSourceFilter = resolved, ptShowAllResults = false)
+        }
     }
 
     fun dismissPtPanel() {
@@ -1445,19 +1470,92 @@ class SearchViewModel @Inject constructor(
             val cp = ch.code
             cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF
         }
+
+        internal fun reconcileSelectedFilter(
+            current: SourceFilter,
+            available: List<SourceFilter>,
+        ): SourceFilter {
+            val targetId = current.siteId ?: return SourceFilter.ALL
+            return available.firstOrNull { it.siteId == targetId } ?: SourceFilter.ALL
+        }
     }
 }
 
-enum class SourceFilter(val siteId: String?, val label: String) {
-    ALL(null, "全部"),
-    MTEAM("mteam", "M-Team"),
-    DIC("dic", "DIC Music"),
-    ONE_PTBA("1ptba", "1PTBA"),
-    FIFTY_TWO_PT("52pt", "52PT"),
-    ;
+/**
+ * Dynamic source filter pill (`全部` plus per-provider tabs discovered from `status.sites`,
+ * `site_results`, `results`, and `site_errors`).
+ *
+ * Provider-specific rules remain strictly scoped by normalized `siteId`:
+ * - Recent-50 listing note: `1ptba` and `52pt` only.
+ * - Freeleech token opt-in & manual phone fallback: `dic` only.
+ */
+data class SourceFilter(
+    val siteId: String?,
+    val label: String,
+) {
+    val isAll: Boolean get() = siteId == null
+    val isDic: Boolean get() = siteId == DIC_ID
+    val isMteam: Boolean get() = siteId == MTEAM_ID
+    val isRecentListingOnly: Boolean get() = siteId == ONE_PTBA_ID || siteId == FIFTY_TWO_PT_ID
 
-    val isRecentListingOnly: Boolean
-        get() = this == ONE_PTBA || this == FIFTY_TWO_PT
+    companion object {
+        const val MTEAM_ID = "mteam"
+        const val DIC_ID = "dic"
+        const val ONE_PTBA_ID = "1ptba"
+        const val FIFTY_TWO_PT_ID = "52pt"
+        const val LUNACD_ID = "lunacd"
+
+        val ALL = SourceFilter(null, "全部")
+        val MTEAM = SourceFilter(MTEAM_ID, "M-Team")
+        val DIC = SourceFilter(DIC_ID, "DIC Music")
+        val ONE_PTBA = SourceFilter(ONE_PTBA_ID, "1PTBA")
+        val FIFTY_TWO_PT = SourceFilter(FIFTY_TWO_PT_ID, "52PT")
+        val LUNACD = SourceFilter(LUNACD_ID, "LunaCD")
+
+        internal val DEFAULT_SITE_FILTERS = listOf(MTEAM, DIC, ONE_PTBA, FIFTY_TWO_PT)
+
+        private val KNOWN_DISPLAY_NAMES = mapOf(
+            MTEAM_ID to "M-Team",
+            DIC_ID to "DIC Music",
+            ONE_PTBA_ID to "1PTBA",
+            FIFTY_TWO_PT_ID to "52PT",
+            LUNACD_ID to "LunaCD",
+        )
+
+        private val WHITESPACE = Regex("\\s+")
+        private const val MAX_ID_LENGTH = 48
+        private const val MAX_LABEL_LENGTH = 24
+
+        /** Normalizes a raw site identifier safely; returns null for blank or malformed IDs. */
+        fun normalizeSiteId(raw: String?): String? {
+            if (raw == null) return null
+            val cleaned = raw.trim().lowercase().filter { !it.isISOControl() }
+            if (cleaned.isEmpty() || cleaned.length > MAX_ID_LENGTH) return null
+            return cleaned
+        }
+
+        /** Sanitizes a display label safely (maps control chars to spaces, collapses whitespace, caps length). */
+        fun sanitizeLabel(raw: String?): String? {
+            if (raw == null) return null
+            val cleaned = raw
+                .map { if (it.isISOControl()) ' ' else it }
+                .joinToString("")
+                .trim()
+                .replace(WHITESPACE, " ")
+            if (cleaned.isEmpty()) return null
+            return if (cleaned.length > MAX_LABEL_LENGTH) cleaned.take(MAX_LABEL_LENGTH - 1) + "…" else cleaned
+        }
+
+        fun resolveDisplayName(siteId: String, candidateName: String? = null): String =
+            sanitizeLabel(candidateName)
+                ?: KNOWN_DISPLAY_NAMES[siteId]
+                ?: siteId
+
+        fun forSite(rawSiteId: String, rawLabel: String? = null): SourceFilter? {
+            val normalized = normalizeSiteId(rawSiteId) ?: return null
+            return SourceFilter(normalized, resolveDisplayName(normalized, rawLabel))
+        }
+    }
 }
 
 enum class DownloadFailureKind {
@@ -1492,7 +1590,7 @@ data class SelectedPtItem(
     val lastError: String? = null,
     val failureKind: DownloadFailureKind? = null,
 ) {
-    val isDic: Boolean get() = siteId.equals("dic", ignoreCase = true)
+    val isDic: Boolean get() = siteId.equals(SourceFilter.DIC_ID, ignoreCase = true)
     val canToggleCoupon: Boolean get() = isDic && couponEligible && !isFreeleech
     val hasFailed: Boolean get() = !lastError.isNullOrBlank()
 }
@@ -1586,6 +1684,62 @@ data class SearchState(
     fun isCandidateFormatIncompatible(candidate: PtTorrentCandidate): Boolean =
         SearchViewModel.isFormatIncompatible(candidate)
 
+    /**
+     * Dynamically discovered source filters: `全部` is always first, followed by per-site filters
+     * discovered from `status.sites`, `site_results` (including empty arrays), global `results`,
+     * and `site_errors`, with safe fallback to the 4 baseline sites on older/offline bridges.
+     */
+    val availableSourceFilters: List<SourceFilter>
+        get() {
+            val ordered = LinkedHashMap<String, SourceFilter>()
+            fun register(rawId: String?, rawName: String? = null) {
+                val id = SourceFilter.normalizeSiteId(rawId) ?: return
+                val existing = ordered[id]
+                val resolved = SourceFilter.resolveDisplayName(id, rawName)
+                if (existing == null) {
+                    ordered[id] = SourceFilter(id, resolved)
+                } else if (existing.label == id && resolved != id) {
+                    ordered[id] = SourceFilter(id, resolved)
+                }
+            }
+
+            if (bridgeSites.isNotEmpty()) {
+                for ((id, site) in bridgeSites) {
+                    register(id, site.name)
+                }
+            } else {
+                for (base in SourceFilter.DEFAULT_SITE_FILTERS) {
+                    register(base.siteId, base.label)
+                }
+            }
+
+            for ((rawKey, list) in ptSiteResults) {
+                val candidateName = list.firstOrNull { !it.siteName.isNullOrBlank() }?.siteName
+                register(rawKey, candidateName)
+            }
+
+            for (c in ptResults) {
+                register(c.siteId, c.siteName)
+            }
+
+            for ((rawErrKey, rawErrVal) in ptSiteErrors) {
+                if (rawErrVal.isBlank()) continue
+                val cleanErrKey = SourceFilter.normalizeSiteId(rawErrKey) ?: continue
+                val alreadyMatched = ordered.values.any { f ->
+                    f.siteId.equals(cleanErrKey, ignoreCase = true) ||
+                        f.label.equals(rawErrKey.trim(), ignoreCase = true)
+                }
+                if (!alreadyMatched) {
+                    register(cleanErrKey, rawErrKey)
+                }
+            }
+
+            return buildList(ordered.size + 1) {
+                add(SourceFilter.ALL)
+                addAll(ordered.values)
+            }
+        }
+
     /** Candidates for the currently selected filter tab (global `results` or per-provider `site_results`). */
     val currentSourceCandidates: List<PtTorrentCandidate>
         get() = when (val sid = selectedSourceFilter.siteId) {
@@ -1595,7 +1749,7 @@ data class SearchState(
 
     /** Global `全部` shows top 3; each individual PT site shows top 10. */
     val activeSourceResultLimit: Int
-        get() = if (selectedSourceFilter == SourceFilter.ALL) {
+        get() = if (selectedSourceFilter.isAll) {
             SearchViewModel.TOP_PT_RESULTS_LIMIT
         } else {
             SearchViewModel.SITE_PT_RESULTS_LIMIT
@@ -1618,8 +1772,12 @@ data class SearchState(
 
     fun siteErrorFor(filter: SourceFilter): String? {
         val sid = filter.siteId ?: return null
-        for ((k, v) in ptSiteErrors) {
-            if (k.equals(sid, ignoreCase = true) || k.equals(filter.label, ignoreCase = true)) {
+        val normLabel = filter.label.trim()
+        for ((rawKey, rawVal) in ptSiteErrors) {
+            val k = rawKey.trim()
+            val v = rawVal.trim()
+            if (k.isEmpty() || v.isEmpty()) continue
+            if (k.equals(sid, ignoreCase = true) || k.equals(normLabel, ignoreCase = true)) {
                 return v
             }
         }
@@ -1629,10 +1787,10 @@ data class SearchState(
     /** True only when DIC is actually unavailable/needs manual fallback on the DIC tab. */
     val isDicManualFallbackNeeded: Boolean
         get() {
-            if (selectedSourceFilter != SourceFilter.DIC) return false
+            if (!selectedSourceFilter.isDic) return false
             if (!bridgeConfigured) return true
             if (siteErrorFor(SourceFilter.DIC) != null) return true
-            val dicStatus = bridgeSites["dic"]
+            val dicStatus = bridgeSites[SourceFilter.DIC_ID]
             return dicStatus == null || !dicStatus.enabled || !dicStatus.ok || dicStatus.isPhoneOnly
         }
 
@@ -1643,15 +1801,17 @@ data class SearchState(
         get() = selectedQueue.mapTo(HashSet()) { it.releaseKey }
 
     val showDicBrowserHint: Boolean
-        get() = ptSiteErrors.keys.any { it.equals("dic", ignoreCase = true) || it.equals("DIC Music", ignoreCase = true) } ||
-            bridgeDicAuthFailed
+        get() = ptSiteErrors.keys.any {
+            val k = it.trim()
+            k.equals(SourceFilter.DIC_ID, ignoreCase = true) || k.equals(SourceFilter.DIC.label, ignoreCase = true)
+        } || bridgeDicAuthFailed
 
     val showMteamBrowserHint: Boolean
         get() = ptPanelOpen && (
             !bridgeSelectedDownload ||
                 bridgeMteamAuthFailed ||
                 siteErrorFor(SourceFilter.MTEAM) != null ||
-                (ptSearched && ptResults.any { it.siteId.equals("mteam", ignoreCase = true) && it.selectionId.isNullOrBlank() })
+                (ptSearched && ptResults.any { it.siteId.equals(SourceFilter.MTEAM_ID, ignoreCase = true) && it.selectionId.isNullOrBlank() })
             )
 
     /** True ONLY after a non-blank query completes cleanly with zero library matches and no error. */

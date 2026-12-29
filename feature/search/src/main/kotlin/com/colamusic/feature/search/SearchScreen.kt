@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -915,7 +916,7 @@ private fun ExtendedSourcesPanel(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                if (state.selectedSourceFilter == SourceFilter.DIC && state.dicFlTokens != null) {
+                if (state.selectedSourceFilter.isDic && state.dicFlTokens != null) {
                     SmallBadge(
                         text = "令牌 ${state.dicFlTokens}",
                         container = MaterialTheme.colorScheme.primaryContainer,
@@ -952,14 +953,14 @@ private fun ExtendedSourcesPanel(
                 return@Column
             }
 
-            // Width-adaptive 5-source filter chips: all 4 providers always discoverable, never clipped
+            // Width-adaptive dynamic source filter chips: `全部` first + all configured/discovered sites
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                SourceFilter.entries.forEach { filter ->
-                    val selected = state.selectedSourceFilter == filter
+                state.availableSourceFilters.forEach { filter ->
+                    val selected = state.selectedSourceFilter.siteId == filter.siteId
                     val count = state.resultCountFor(filter)
                     val siteErr = state.siteErrorFor(filter)
                     val siteStatus = state.siteStatusFor(filter)
@@ -983,7 +984,9 @@ private fun ExtendedSourcesPanel(
                         } else null,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .widthIn(max = 180.dp)
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -1003,13 +1006,14 @@ private fun ExtendedSourcesPanel(
                                 else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
 
-            // Concise tab-specific scope caption for recent-50 sites
+            // Concise tab-specific scope caption ONLY for recent-50 sites (1PTBA & 52PT)
             if (state.selectedSourceFilter.isRecentListingOnly) {
                 Text(
                     "仅检索最近 50 条音乐发布",
@@ -1047,8 +1051,8 @@ private fun ExtendedSourcesPanel(
                     val activeSiteError = state.siteErrorFor(activeFilter)
                     val activeSiteStatus = state.siteStatusFor(activeFilter)
 
-                    // Show concise error / neutral status for active filter
-                    if (activeFilter == SourceFilter.ALL && state.ptSiteErrors.isNotEmpty()) {
+                    // Show concise error / offline / neutral status for active filter
+                    if (activeFilter.isAll && state.ptSiteErrors.isNotEmpty()) {
                         Text(
                             "部分站点异常：" + state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" },
                             style = MaterialTheme.typography.labelSmall,
@@ -1069,6 +1073,12 @@ private fun ExtendedSourcesPanel(
                             activeSiteStatus.message.ifBlank { "${activeFilter.label} 尚未在服务端启用" },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (activeSiteStatus != null && !activeSiteStatus.ok && !activeSiteStatus.isPhoneOnly) {
+                        Text(
+                            activeSiteStatus.message.ifBlank { "${activeFilter.label} 当前离线或未就绪" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
                         )
                     }
 
@@ -1092,7 +1102,7 @@ private fun ExtendedSourcesPanel(
                                     )
                                 ExtendedCandidateCard(
                                     candidate = candidate,
-                                    showSourceBadge = activeFilter == SourceFilter.ALL,
+                                    showSourceBadge = activeFilter.isAll,
                                     directDownloadEnabled = directEnabled,
                                     isMetadataOnly = candidate.qualityBadge.trim() == "仅目录",
                                     isSelected = isSelected,
@@ -1122,9 +1132,9 @@ private fun ExtendedSourcesPanel(
                         val emptyText = when {
                             activeFilter.isRecentListingOnly ->
                                 "${activeFilter.label} 最近 50 条音乐发布中未找到「${state.query}」"
-                            activeFilter == SourceFilter.ALL ->
+                            activeFilter.isAll ->
                                 "未找到「${state.query}」，可尝试「歌手 专辑名」"
-                            activeSiteStatus != null && !activeSiteStatus.enabled -> null
+                            activeSiteStatus != null && (!activeSiteStatus.enabled || (!activeSiteStatus.ok && !activeSiteStatus.isPhoneOnly)) -> null
                             else ->
                                 "${activeFilter.label} 暂无「${state.query}」的匹配结果"
                         }
@@ -1177,7 +1187,7 @@ private fun ExtendedSourcesPanel(
                                 }
                             }
                         }
-                    } else if (activeFilter == SourceFilter.MTEAM && state.showMteamBrowserHint) {
+                    } else if (activeFilter.isMteam && state.showMteamBrowserHint) {
                         OutlinedButton(
                             onClick = { onOpenOfficialSite(OFFICIAL_MTEAM_URL) },
                             shape = RoundedCornerShape(10.dp),
