@@ -1,4 +1,4 @@
-"""An interactive fnOS Firefox viewer. Only the SSH operator receives the display."""
+"""Single-session fnOS Firefox viewer for fnOS App Center or an interactive SSH operator."""
 import asyncio
 import base64
 import fcntl
@@ -154,7 +154,7 @@ async def wait_port(port):
     raise RuntimeError("display unavailable")
 
 
-async def main():
+async def main(web_session=None):
     os.umask(0o077)
     with open("/console/display.lock", "a") as lock:
         try:
@@ -169,11 +169,13 @@ async def main():
         if not env.exists():
             print("The NAS browser is starting. Please try again shortly.", file=sys.stderr)
             return 1
-        os.environ.update(json.loads(env.read_text()))
+        if not web_session:
+            os.environ.update(json.loads(env.read_text()))
         loop = asyncio.get_running_loop()
         stop = asyncio.Event()
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            loop.add_signal_handler(sig, stop.set)
+        if not web_session:
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                loop.add_signal_handler(sig, stop.set)
         children = []
         job = None
         try:
@@ -188,7 +190,7 @@ async def main():
                 await wait_port(port)
                 if proc.returncode is not None:
                     raise RuntimeError("unable to start private display")
-            job = asyncio.create_task(display())
+            job = asyncio.create_task(web_session() if web_session else display())
             end = loop.time() + 600
             while not stop.is_set() and loop.time() < end:
                 if READY.exists():
@@ -211,6 +213,52 @@ async def main():
                     except asyncio.TimeoutError:
                         c.kill()
                         await c.wait()
+
+
+async def web_console(reader, writer):
+    """Only the owner's private socket. No cookies or site credentials are received."""
+    async def stream():
+        frames, server = await asyncio.open_connection("127.0.0.1", 6080)
+        tasks = []
+        try:
+            server.write(b"GET /websockify HTTP/1.1\r\nHost: 127.0.0.1:6080\r\n"
+                         b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                         b"Sec-WebSocket-Protocol: binary\r\nSec-WebSocket-Key: " + key +
+                         b"\r\nOrigin: http://127.0.0.1:6080\r\n\r\n")
+            await server.drain()
+
+            async def copy(src, dst):
+                while chunk := await src.read(65536):
+                    dst.write(chunk)
+                    await dst.drain()
+
+            tasks = [asyncio.create_task(copy(reader, server)), asyncio.create_task(copy(frames, writer))]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            server.close()
+
+    try:
+        line = await asyncio.wait_for(reader.readline(), 4)
+        if line == b"STATUS\n":
+            writer.write(b"READY\n" if READY.exists() else b"LOGIN\n")
+            await writer.drain()
+        elif re.fullmatch(rb"SHOW [A-Za-z0-9+/]{22}==\n", line):
+            key = line[5:-1]
+            await main(stream)
+    except (RuntimeError, ValueError, OSError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        writer.close()
+
+
+async def web_listener(path=Path("/console/web.sock")):
+    path.unlink(missing_ok=True)
+    listener = await asyncio.start_unix_server(web_console, path=str(path), limit=4096)
+    os.chmod(path, 0o600)
+    return listener
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import sys
 from urllib.parse import urlsplit
 
 BASE = "https://dicmusic.com"
@@ -21,6 +22,10 @@ MAX_FILE = 4 * 1024 * 1024
 
 class LoginRequired(Exception):
     pass
+
+
+class InvalidSession(LoginRequired):
+    """A stale selection cannot invalidate the current signed-in account."""
 
 
 def groups(rows):
@@ -96,7 +101,7 @@ class Browser:
 
     async def execute(self,msg):
         if not MARK.exists() or msg.get("scope")!=MARK.read_text():
-            raise LoginRequired
+            raise InvalidSession
         op=msg["op"]
         if op=="browse":
             term=msg["term"]
@@ -133,6 +138,8 @@ class Browser:
                 async with self.lock:
                     result=await self.execute(msg)
                 reply=b"OK\n"+result
+            except InvalidSession:
+                reply=b"LOGIN\n"
             except LoginRequired:
                 self.signed_out()
                 reply=b"LOGIN\n"
@@ -148,6 +155,8 @@ class Browser:
 
 async def main():
     from playwright.async_api import async_playwright
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from dic_console import web_listener
     os.umask(0o077)
     MARK.unlink(missing_ok=True)
     API.unlink(missing_ok=True)
@@ -176,10 +185,12 @@ async def main():
         Path("/tmp/cola-display").write_text(json.dumps({k:os.environ[k] for k in ("DISPLAY","XAUTHORITY")}))
         runner.changed.set()
         watcher=asyncio.create_task(runner.watch())
-        async with await asyncio.start_unix_server(runner.serve,path=str(API),limit=4096):
+        async with (await web_listener(),
+                    await asyncio.start_unix_server(runner.serve,path=str(API),limit=4096)):
             os.chmod(API,0o600)
             print("DIC browser ready")
             await stopped.wait()
+        Path("/console/web.sock").unlink(missing_ok=True)
         watcher.cancel()
         runner.signed_out()
         API.unlink(missing_ok=True)
