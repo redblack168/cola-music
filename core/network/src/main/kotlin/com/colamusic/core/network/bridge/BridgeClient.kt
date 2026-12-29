@@ -102,6 +102,7 @@ class BridgeClient @Inject constructor(
     /**
      * Submits a user-confirmed PT result selection by opaque `selection_id` to
      * `POST /api/v1/cola/select` with `X-Cola-Confirm: 1`.
+     * Preserves exact `{"selection_id":"..."}` body for all normal submissions.
      * Rejects redirects, never blindly retries, accepts HTTP 200 or 202 only.
      */
     suspend fun selectDownload(selectionId: String): Outcome<ColaJob> {
@@ -110,6 +111,27 @@ class BridgeClient @Inject constructor(
             return Outcome.Failure(IllegalArgumentException("blank selection_id"), "该条目不支持直接选择下载")
         }
         val payload = json.encodeToString(ColaSelectRequest(selectionId = trimmed))
+        return executeRequest(
+            config = store.current(),
+            pathSegments = listOf("api", "v1", "cola", "select"),
+            method = "POST",
+            extraHeaders = mapOf(HEADER_CONFIRM to "1"),
+            body = payload.toRequestBody(jsonMediaType),
+            acceptedCodes = ACCEPTED_WRITE_CODES,
+        ) { body -> json.decodeFromString<ColaJob>(body) }
+    }
+
+    /**
+     * Submits a user-confirmed eligible DIC Music selection with explicit freeleech coupon opt-in:
+     * sends exact `{"selection_id":"...","use_coupon":true}` to `POST /api/v1/cola/select`
+     * with `X-Cola-Confirm: 1`. No retries, no redirects, no silent fallback to regular download.
+     */
+    suspend fun selectDownloadWithCoupon(selectionId: String): Outcome<ColaJob> {
+        val trimmed = selectionId.trim()
+        if (trimmed.isEmpty()) {
+            return Outcome.Failure(IllegalArgumentException("blank selection_id"), "该条目不支持直接选择下载")
+        }
+        val payload = json.encodeToString(ColaSelectCouponRequest(selectionId = trimmed, useCoupon = true))
         return executeRequest(
             config = store.current(),
             pathSegments = listOf("api", "v1", "cola", "select"),

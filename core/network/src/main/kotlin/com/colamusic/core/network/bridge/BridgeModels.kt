@@ -92,8 +92,34 @@ data class PtSearchResponse(
     @SerialName("resolved_albums") val resolvedAlbums: List<String> = emptyList(),
     val recommended: PtTorrentCandidate? = null,
     val results: List<PtTorrentCandidate> = emptyList(),
+    @SerialName("site_results") val siteResults: Map<String, List<PtTorrentCandidate>> = emptyMap(),
     @SerialName("site_errors") val siteErrors: Map<String, String> = emptyMap(),
-)
+) {
+    /**
+     * Per-provider candidate lists keyed by normalized lowercase site ID (`mteam`, `dic`, `1ptba`, `52pt`).
+     * Falls back to grouping [results] by `siteId` for older servers that do not send `site_results`.
+     */
+    fun resolvedSiteResults(): Map<String, List<PtTorrentCandidate>> {
+        if (siteResults.isNotEmpty()) {
+            val normalized = LinkedHashMap<String, List<PtTorrentCandidate>>(siteResults.size)
+            for ((rawKey, list) in siteResults) {
+                val key = rawKey.trim().lowercase()
+                if (key.isNotEmpty()) normalized[key] = list
+            }
+            return normalized
+        }
+        return results.groupBy { it.siteId.trim().lowercase() }
+    }
+
+    /** Matches `site_errors` by either provider ID (e.g. `1ptba`) or display name (e.g. `1PTBA`). */
+    fun siteErrorFor(siteId: String, displayName: String? = null): String? {
+        for ((k, v) in siteErrors) {
+            if (k.equals(siteId, ignoreCase = true)) return v
+            if (!displayName.isNullOrBlank() && k.equals(displayName, ignoreCase = true)) return v
+        }
+        return null
+    }
+}
 
 @Serializable
 data class ColaTrackRef(
@@ -124,6 +150,12 @@ data class ColaJob(
 @Serializable
 internal data class ColaSelectRequest(
     @SerialName("selection_id") val selectionId: String,
+)
+
+@Serializable
+internal data class ColaSelectCouponRequest(
+    @SerialName("selection_id") val selectionId: String,
+    @SerialName("use_coupon") val useCoupon: Boolean,
 )
 
 @Serializable

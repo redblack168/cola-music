@@ -21,6 +21,7 @@ import com.colamusic.core.model.SongQualityRanker
 import com.colamusic.core.network.MusicServerRepository
 import com.colamusic.core.network.bridge.BridgeClient
 import com.colamusic.core.network.bridge.BridgeConfigStore
+import com.colamusic.core.network.bridge.BridgeSiteStatus
 import com.colamusic.core.network.bridge.ColaJob
 import com.colamusic.core.network.bridge.ColaTrackRef
 import com.colamusic.core.network.bridge.PtTorrentCandidate
@@ -76,9 +77,13 @@ class SearchViewModel @Inject constructor(
     val recentQueries: StateFlow<List<String>> = history.recent
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val rememberHistory: StateFlow<Boolean> = history.rememberHistory
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
     val currentSong: StateFlow<Song?> = controller.currentSong
 
     private val searchTokenGen = AtomicLong(0L)
+    private val historyMutationGen = AtomicLong(0L)
     private var localSearchJob: Job? = null
     private var remoteSearchJob: Job? = null
     private var ptSearchJob: Job? = null
@@ -99,6 +104,8 @@ class SearchViewModel @Inject constructor(
                         bridgeManualImport = false,
                         bridgeSelectedDownload = false,
                         bridgeMusicDestination = null,
+                        bridgeSites = emptyMap(),
+                        dicFlTokens = null,
                         bridgeDicPhoneOnly = false,
                         bridgeDicAuthFailed = false,
                         bridgeMteamAuthFailed = false,
@@ -205,7 +212,10 @@ class SearchViewModel @Inject constructor(
         val token = searchTokenGen.incrementAndGet()
         cancelActiveSearches()
         val scopedFolder = repo.selectedMusicFolderId.value != null
-        _state.update { resetState(it, query = suggested, localBusy = !scopedFolder, remoteBusy = true) }
+        _state.update {
+            resetState(it, query = suggested, localBusy = !scopedFolder, remoteBusy = true)
+                .copy(historyExpanded = false)
+        }
         launchProgressiveSearch(suggested, token, immediateLocal = true, immediateRemote = true, scopedFolder = scopedFolder)
     }
 
@@ -279,15 +289,18 @@ class SearchViewModel @Inject constructor(
             is Outcome.Success -> {
                 capabilitiesLoaded = true
                 val st = statusOut.value
-                val dicSite = st.sites.firstOrNull { it.id.equals("dic", ignoreCase = true) }
+                val siteMap = st.sites.associateBy { it.id.trim().lowercase() }
+                val dicSite = siteMap["dic"]
                 val dicPhoneOnly = dicSite?.isPhoneOnly == true
                 val dicFailed = dicSite != null && !dicSite.ok && !dicPhoneOnly
-                val mteamFailed = st.sites.any { it.id.equals("mteam", ignoreCase = true) && !it.ok && !it.isPhoneOnly }
+                val mteamFailed = siteMap["mteam"]?.let { !it.ok && !it.isPhoneOnly } ?: false
                 _state.update { cur ->
                     cur.copy(
                         bridgeManualImport = st.manualImport,
                         bridgeSelectedDownload = st.selectedDownload,
                         bridgeMusicDestination = st.resolvedMusicDestination,
+                        bridgeSites = siteMap,
+                        dicFlTokens = dicSite?.flTokens,
                         bridgeDicPhoneOnly = dicPhoneOnly,
                         bridgeDicAuthFailed = dicFailed,
                         bridgeMteamAuthFailed = mteamFailed,
@@ -301,14 +314,17 @@ class SearchViewModel @Inject constructor(
     }
 
     /**
-     * Explicit user-triggered PT search (never auto-runs and never auto-submits downloads).
-     * Preserves server rank; when `selected_download` is enabled and selectable items exist,
-     * replaces stale `selection_id` tokens for matching releases already in the selection list
-     * and preselects the best compatible lossless/high bit depth option without duplicating.
+     * Explicit user-triggered extended search (one network call serves all four providers).
+     * Preserves server rank; reconciles stale `selection_id` tokens across global and per-site
+     * results without duplicating, and preselects the best compatible lossless/high bit depth
+     * release from global results. Records history deliberately only if no history delete/clear
+     * occurred while in flight.
      */
     fun searchPt() {
         val q = _state.value.query.trim()
         val token = searchTokenGen.get()
+        val histGen = historyMutationGen.get()
+        val histEpoch = history.currentEpoch()
         ptSearchJob?.cancel()
 
         if (q.isBlank()) {
@@ -330,6 +346,7 @@ class SearchViewModel @Inject constructor(
                     ptBusy = false,
                     ptSearched = false,
                     ptResults = emptyList(),
+                    ptSiteResults = emptyMap(),
                     ptRecommended = null,
                     ptResolvedAlbums = emptyList(),
                     ptSiteErrors = emptyMap(),
@@ -345,6 +362,7 @@ class SearchViewModel @Inject constructor(
                     ptPanelOpen = true,
                     ptBusy = true,
                     ptShowAllResults = false,
+                    historyExpanded = false,
                     ptError = null,
                     ptSiteErrors = emptyMap(),
                 )
@@ -359,6 +377,7 @@ class SearchViewModel @Inject constructor(
             when (outcome) {
                 is Outcome.Success -> {
                     val data = outcome.value
+                    val resolvedPerSite = data.resolvedSiteResults()
                     val canSelect = _state.value.bridgeSelectedDownload
                     val preselected = if (canSelect) pickDefaultSelection(data.results) else null
                     _state.update { cur ->
@@ -366,6 +385,7 @@ class SearchViewModel @Inject constructor(
                             reconcileSelectionQueue(
                                 existing = cur.selectedQueue,
                                 freshResults = data.results,
+                                freshSiteResults = resolvedPerSite,
                                 query = q,
                                 preselected = preselected,
                             )
@@ -376,6 +396,7 @@ class SearchViewModel @Inject constructor(
                             ptBusy = false,
                             ptSearched = true,
                             ptResults = data.results, // Preserve server rank strictly
+                            ptSiteResults = resolvedPerSite,
                             ptRecommended = data.recommended,
                             ptResolvedAlbums = data.resolvedAlbums,
                             ptSiteErrors = data.siteErrors,
@@ -383,7 +404,10 @@ class SearchViewModel @Inject constructor(
                             selectedQueue = nextQueue,
                         )
                     }
-                    if (data.results.isNotEmpty()) history.record(q)
+                    val hasAnyProviderHit = data.results.isNotEmpty() || resolvedPerSite.values.any { it.isNotEmpty() }
+                    if (hasAnyProviderHit && histGen == historyMutationGen.get()) {
+                        history.record(q, expectedEpoch = histEpoch)
+                    }
                 }
                 is Outcome.Failure -> {
                     _state.update {
@@ -396,6 +420,11 @@ class SearchViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    /** Switches provider tab locally with ZERO network calls and NEVER auto-queues another release. */
+    fun selectSourceFilter(filter: SourceFilter) {
+        _state.update { it.copy(selectedSourceFilter = filter, ptShowAllResults = false) }
     }
 
     fun dismissPtPanel() {
@@ -426,6 +455,20 @@ class SearchViewModel @Inject constructor(
                 state.selectedQueue + candidate.toSelectedItem(state.query.trim())
             }
             state.copy(selectedQueue = next, fnosActionError = null)
+        }
+    }
+
+    /** Toggles DIC freeleech token opt-in for an eligible DIC item inside confirmation. */
+    fun toggleSelectedItemCoupon(selectionId: String) {
+        _state.update { cur ->
+            val next = cur.selectedQueue.map { item ->
+                if (item.selectionId == selectionId && item.canToggleCoupon) {
+                    item.copy(useCoupon = !item.useCoupon)
+                } else {
+                    item
+                }
+            }
+            cur.copy(selectedQueue = next)
         }
     }
 
@@ -460,7 +503,9 @@ class SearchViewModel @Inject constructor(
             val freshItem = candidate.toSelectedItem(state.query.trim())
             val idx = state.selectedQueue.indexOfFirst { it.selectionId == sid || it.releaseKey == rKey }
             val next = if (idx >= 0) {
-                state.selectedQueue.toMutableList().apply { set(idx, freshItem) }
+                val existing = state.selectedQueue[idx]
+                val merged = if (freshItem.canToggleCoupon) freshItem.copy(useCoupon = existing.useCoupon) else freshItem
+                state.selectedQueue.toMutableList().apply { set(idx, merged) }
             } else {
                 state.selectedQueue + freshItem
             }
@@ -478,9 +523,12 @@ class SearchViewModel @Inject constructor(
 
     /**
      * Sequentially submits each selected `selection_id` via `POST /api/v1/cola/select`
-     * after ONE explicit user confirmation. Immediately removes each succeeded item from
-     * `selectedQueue` so completed items are never blindly repeated, and summarizes per-item
-     * successes and failures concisely without duplicating error banners.
+     * after ONE explicit user confirmation.
+     * - Confirmed eligible DIC items with `useCoupon == true` call [BridgeClient.selectDownloadWithCoupon]
+     *   (`{"selection_id":"...","use_coupon":true}`).
+     * - All other items call [BridgeClient.selectDownload] (`{"selection_id":"..."}`).
+     * - No retries and no silent regular fallback if a coupon/token fails.
+     * - Immediately removes each succeeded item so completed items are never repeated.
      */
     fun confirmSubmitSelectedQueue() {
         val cur = _state.value
@@ -502,7 +550,14 @@ class SearchViewModel @Inject constructor(
             val failures = mutableListOf<Pair<String, String>>()
 
             for (item in toSubmit) {
-                when (val outcome = withContext(ioDispatcher) { bridgeClient.selectDownload(item.selectionId) }) {
+                val outcome = withContext(ioDispatcher) {
+                    if (item.canToggleCoupon && item.useCoupon) {
+                        bridgeClient.selectDownloadWithCoupon(item.selectionId)
+                    } else {
+                        bridgeClient.selectDownload(item.selectionId)
+                    }
+                }
+                when (outcome) {
                     is Outcome.Success -> {
                         val job = outcome.value
                         succeeded.add(item.title)
@@ -785,18 +840,71 @@ class SearchViewModel @Inject constructor(
     fun clearFnosError() = _state.update { it.copy(fnosActionError = null) }
     fun clearBatchSummary() = _state.update { it.copy(lastBatchSummary = null) }
 
-    fun runRecent(query: String) {
-        val trimmed = query.trim()
+    fun toggleHistoryExpanded(open: Boolean? = null) {
+        _state.update { cur -> cur.copy(historyExpanded = open ?: !cur.historyExpanded) }
+    }
+
+    /**
+     * Explicit user submission (keyboard Search IME action). Records history deliberately
+     * (never while typing or on refresh) and runs immediate search.
+     */
+    fun submitQuery() {
+        val trimmed = _state.value.query.trim()
         if (trimmed.isEmpty()) return
+        val histGen = historyMutationGen.get()
+        val histEpoch = history.currentEpoch()
+        viewModelScope.launch {
+            if (histGen == historyMutationGen.get()) {
+                history.record(trimmed, expectedEpoch = histEpoch)
+            }
+        }
         val token = searchTokenGen.incrementAndGet()
         cancelActiveSearches()
         val scopedFolder = repo.selectedMusicFolderId.value != null
-        _state.update { resetState(it, query = trimmed, localBusy = !scopedFolder, remoteBusy = true) }
+        _state.update {
+            resetState(it, query = trimmed, localBusy = !scopedFolder, remoteBusy = true)
+                .copy(historyExpanded = false)
+        }
         launchProgressiveSearch(trimmed, token, immediateLocal = true, immediateRemote = true, scopedFolder = scopedFolder)
     }
 
-    fun clearRecent() = viewModelScope.launch { history.clear() }
-    fun removeRecent(query: String) = viewModelScope.launch { history.remove(query) }
+    fun runRecent(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        val histGen = historyMutationGen.get()
+        val histEpoch = history.currentEpoch()
+        viewModelScope.launch {
+            if (histGen == historyMutationGen.get()) {
+                history.record(trimmed, expectedEpoch = histEpoch)
+            }
+        }
+        val token = searchTokenGen.incrementAndGet()
+        cancelActiveSearches()
+        val scopedFolder = repo.selectedMusicFolderId.value != null
+        _state.update {
+            resetState(it, query = trimmed, localBusy = !scopedFolder, remoteBusy = true)
+                .copy(historyExpanded = false)
+        }
+        launchProgressiveSearch(trimmed, token, immediateLocal = true, immediateRemote = true, scopedFolder = scopedFolder)
+    }
+
+    fun clearRecent() {
+        historyMutationGen.incrementAndGet()
+        viewModelScope.launch { history.clear() }
+    }
+
+    fun removeRecent(query: String) {
+        historyMutationGen.incrementAndGet()
+        viewModelScope.launch { history.remove(query) }
+    }
+
+    fun setRememberHistory(enabled: Boolean) {
+        historyMutationGen.incrementAndGet()
+        if (!enabled) {
+            _state.update { it.copy(historyExpanded = false) }
+        }
+        viewModelScope.launch { history.setRememberHistory(enabled) }
+    }
 
     private fun cancelActiveSearches() {
         localSearchJob?.cancel()
@@ -825,7 +933,9 @@ class SearchViewModel @Inject constructor(
         ptBusy = false,
         ptSearched = false,
         ptShowAllResults = false,
+        selectedSourceFilter = SourceFilter.ALL,
         ptResults = emptyList(),
+        ptSiteResults = emptyMap(),
         ptRecommended = null,
         ptResolvedAlbums = emptyList(),
         ptSiteErrors = emptyMap(),
@@ -857,7 +967,8 @@ class SearchViewModel @Inject constructor(
      *      albums never leak into scoped folder queries.
      *   2. Primary Navidrome search is debounced (250ms remote only) and fires a SINGLE
      *      `repo.search` call; song quality ranking & deduplication run off-main on [defaultDispatcher].
-     *   3. Secondary lookups (variant queries, PT metadata) NEVER block and NEVER auto-run.
+     *   3. Secondary lookups (variant queries, extended search) NEVER block and NEVER auto-run.
+     *   4. Never records search history from typing, refresh, or late async responses.
      */
     private fun launchProgressiveSearch(
         raw: String,
@@ -949,7 +1060,6 @@ class SearchViewModel @Inject constructor(
                         }
                         if (token != searchTokenGen.get()) return@launch
 
-                        var hasAnyHits = false
                         _state.update { cur ->
                             val mergedAlbums = if (scopedFolder) {
                                 remote.albums
@@ -957,9 +1067,6 @@ class SearchViewModel @Inject constructor(
                                 mergeAlbums(remote.albums, cur.localAlbums)
                             }
                             val merged = remote.copy(albums = mergedAlbums)
-                            hasAnyHits = merged.artists.isNotEmpty() ||
-                                merged.albums.isNotEmpty() ||
-                                ranked.isNotEmpty()
                             cur.copy(
                                 remoteBusy = false,
                                 searched = true,
@@ -969,7 +1076,6 @@ class SearchViewModel @Inject constructor(
                                 rankedSongs = ranked,
                             )
                         }
-                        if (hasAnyHits) history.record(trimmed)
                     }
                     is Outcome.Failure -> {
                         val errMsg = outcome.message ?: outcome.error.message ?: "搜索失败"
@@ -1098,13 +1204,21 @@ class SearchViewModel @Inject constructor(
         internal fun reconcileSelectionQueue(
             existing: List<SelectedPtItem>,
             freshResults: List<PtTorrentCandidate>,
+            freshSiteResults: Map<String, List<PtTorrentCandidate>> = emptyMap(),
             query: String,
             preselected: PtTorrentCandidate?,
         ): List<SelectedPtItem> {
-            val freshByRelease = LinkedHashMap<String, PtTorrentCandidate>(freshResults.size)
+            val freshByRelease = LinkedHashMap<String, PtTorrentCandidate>(freshResults.size + 12)
             for (c in freshResults) {
                 if (!c.selectionId.isNullOrBlank()) {
                     freshByRelease.putIfAbsent(c.stableReleaseKey, c)
+                }
+            }
+            for (siteList in freshSiteResults.values) {
+                for (c in siteList) {
+                    if (!c.selectionId.isNullOrBlank()) {
+                        freshByRelease.putIfAbsent(c.stableReleaseKey, c)
+                    }
                 }
             }
             val seenReleaseKeys = HashSet<String>(existing.size + 1)
@@ -1112,7 +1226,9 @@ class SearchViewModel @Inject constructor(
             for (item in existing) {
                 val refreshed = freshByRelease[item.releaseKey]
                 val nextItem = if (refreshed != null) {
-                    refreshed.toSelectedItem(query.ifBlank { item.searchQuery })
+                    val rebuilt = refreshed.toSelectedItem(query.ifBlank { item.searchQuery })
+                    // Preserve user's explicit DIC coupon choice if the refreshed release is still eligible.
+                    if (rebuilt.canToggleCoupon) rebuilt.copy(useCoupon = item.useCoupon) else rebuilt
                 } else {
                     item
                 }
@@ -1161,15 +1277,35 @@ class SearchViewModel @Inject constructor(
     }
 }
 
+enum class SourceFilter(val siteId: String?, val label: String) {
+    ALL(null, "全部"),
+    MTEAM("mteam", "M-Team"),
+    DIC("dic", "DIC Music"),
+    ONE_PTBA("1ptba", "1PTBA"),
+    FIFTY_TWO_PT("52pt", "52PT"),
+    ;
+
+    val isRecentListingOnly: Boolean
+        get() = this == ONE_PTBA || this == FIFTY_TWO_PT
+}
+
 data class SelectedPtItem(
     val selectionId: String,
     val releaseKey: String,
+    val siteId: String,
     val title: String,
     val siteName: String,
     val qualityBadge: String,
     val sizeBytes: Long,
     val searchQuery: String,
-)
+    val isFreeleech: Boolean = false,
+    val couponEligible: Boolean = false,
+    val useCoupon: Boolean = false,
+    val couponNote: String? = null,
+) {
+    val isDic: Boolean get() = siteId.equals("dic", ignoreCase = true)
+    val canToggleCoupon: Boolean get() = isDic && couponEligible && !isFreeleech
+}
 
 typealias PendingTorrentFile = StagedTorrentFile
 
@@ -1185,6 +1321,7 @@ data class SearchState(
     val searched: Boolean = false,
     val searchError: String? = null,
     val suggestedAlternateQuery: String? = null,
+    val historyExpanded: Boolean = false,
     val scanning: Boolean = false,
     val scanStatusText: String? = null,
     val localAlbums: List<Album> = emptyList(),
@@ -1196,6 +1333,8 @@ data class SearchState(
     val bridgeManualImport: Boolean = false,
     val bridgeSelectedDownload: Boolean = false,
     val bridgeMusicDestination: String? = null,
+    val bridgeSites: Map<String, BridgeSiteStatus> = emptyMap(),
+    val dicFlTokens: Int? = null,
     val bridgeDicPhoneOnly: Boolean = false,
     val bridgeDicAuthFailed: Boolean = false,
     val bridgeMteamAuthFailed: Boolean = false,
@@ -1203,9 +1342,11 @@ data class SearchState(
     val ptBusy: Boolean = false,
     val ptSearched: Boolean = false,
     val ptShowAllResults: Boolean = false,
+    val selectedSourceFilter: SourceFilter = SourceFilter.ALL,
     val ptResolvedAlbums: List<String> = emptyList(),
     val ptRecommended: PtTorrentCandidate? = null,
     val ptResults: List<PtTorrentCandidate> = emptyList(),
+    val ptSiteResults: Map<String, List<PtTorrentCandidate>> = emptyMap(),
     val ptSiteErrors: Map<String, String> = emptyMap(),
     val ptError: String? = null,
     // Multi-search selection queue for selected_download + selection_id
@@ -1217,7 +1358,7 @@ data class SearchState(
     val pendingTorrentImports: List<PendingTorrentFile> = emptyList(),
     val torrentImportBusy: Boolean = false,
     val fnosActionError: String? = null,
-    // Accessible download tasks (GET /api/v1/cola/jobs)
+    // Accessible collapsible download tasks (GET /api/v1/cola/jobs)
     val colaTasksOpen: Boolean = false,
     val colaJobs: List<ColaJob> = emptyList(),
     val colaJobsLoading: Boolean = false,
@@ -1231,11 +1372,47 @@ data class SearchState(
     val activeColaJobCount: Int get() = colaJobs.count { it.isActive }
     val readyColaJobCount: Int get() = colaJobs.count { it.isReady }
 
+    /** Candidates for the currently selected filter tab (global `results` or per-provider `site_results`). */
+    val currentSourceCandidates: List<PtTorrentCandidate>
+        get() = when (val sid = selectedSourceFilter.siteId) {
+            null -> ptResults
+            else -> ptSiteResults[sid].orEmpty()
+        }
+
     val visiblePtResults: List<PtTorrentCandidate>
-        get() = if (ptShowAllResults) ptResults else ptResults.take(SearchViewModel.TOP_PT_RESULTS_LIMIT)
+        get() = if (ptShowAllResults) currentSourceCandidates
+        else currentSourceCandidates.take(SearchViewModel.TOP_PT_RESULTS_LIMIT)
 
     val hiddenPtResultCount: Int
-        get() = (ptResults.size - SearchViewModel.TOP_PT_RESULTS_LIMIT).coerceAtLeast(0)
+        get() = (currentSourceCandidates.size - SearchViewModel.TOP_PT_RESULTS_LIMIT).coerceAtLeast(0)
+
+    fun resultCountFor(filter: SourceFilter): Int = when (val sid = filter.siteId) {
+        null -> ptResults.size
+        else -> ptSiteResults[sid]?.size ?: 0
+    }
+
+    fun siteStatusFor(filter: SourceFilter): BridgeSiteStatus? =
+        filter.siteId?.let { bridgeSites[it] }
+
+    fun siteErrorFor(filter: SourceFilter): String? {
+        val sid = filter.siteId ?: return null
+        for ((k, v) in ptSiteErrors) {
+            if (k.equals(sid, ignoreCase = true) || k.equals(filter.label, ignoreCase = true)) {
+                return v
+            }
+        }
+        return null
+    }
+
+    /** True only when DIC is actually unavailable/needs manual fallback on the DIC tab. */
+    val isDicManualFallbackNeeded: Boolean
+        get() {
+            if (selectedSourceFilter != SourceFilter.DIC) return false
+            if (!bridgeConfigured) return true
+            if (siteErrorFor(SourceFilter.DIC) != null) return true
+            val dicStatus = bridgeSites["dic"]
+            return dicStatus == null || !dicStatus.enabled || !dicStatus.ok || dicStatus.isPhoneOnly
+        }
 
     val selectedSelectionIds: Set<String>
         get() = selectedQueue.mapTo(HashSet()) { it.selectionId }
@@ -1244,13 +1421,14 @@ data class SearchState(
         get() = selectedQueue.mapTo(HashSet()) { it.releaseKey }
 
     val showDicBrowserHint: Boolean
-        get() = ptSiteErrors.keys.any { it.equals("dic", ignoreCase = true) } || bridgeDicAuthFailed
+        get() = ptSiteErrors.keys.any { it.equals("dic", ignoreCase = true) || it.equals("DIC Music", ignoreCase = true) } ||
+            bridgeDicAuthFailed
 
     val showMteamBrowserHint: Boolean
         get() = ptPanelOpen && (
             !bridgeSelectedDownload ||
                 bridgeMteamAuthFailed ||
-                ptSiteErrors.keys.any { it.equals("mteam", ignoreCase = true) } ||
+                siteErrorFor(SourceFilter.MTEAM) != null ||
                 (ptSearched && ptResults.any { it.siteId.equals("mteam", ignoreCase = true) && it.selectionId.isNullOrBlank() })
             )
 
@@ -1281,15 +1459,24 @@ data class SearchState(
             ptResults.isEmpty() && ptSiteErrors.isEmpty()
 }
 
-private fun PtTorrentCandidate.toSelectedItem(query: String): SelectedPtItem = SelectedPtItem(
-    selectionId = selectionId!!.trim(),
-    releaseKey = stableReleaseKey,
-    title = title,
-    siteName = siteName,
-    qualityBadge = qualityBadge,
-    sizeBytes = sizeBytes,
-    searchQuery = query,
-)
+private fun PtTorrentCandidate.toSelectedItem(query: String): SelectedPtItem {
+    val isDic = siteId.equals("dic", ignoreCase = true)
+    val eligible = isDic && willUseCoupon && !isFreeleech
+    return SelectedPtItem(
+        selectionId = selectionId!!.trim(),
+        releaseKey = stableReleaseKey,
+        siteId = siteId.trim().lowercase(),
+        title = title,
+        siteName = siteName,
+        qualityBadge = qualityBadge,
+        sizeBytes = sizeBytes,
+        searchQuery = query,
+        isFreeleech = isFreeleech,
+        couponEligible = eligible,
+        useCoupon = eligible,
+        couponNote = couponNote?.takeIf { it.isNotBlank() },
+    )
+}
 
 private fun CachedAlbumEntity.toDomain(): Album = Album(
     id = id,
