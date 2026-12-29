@@ -766,4 +766,24 @@ class BridgeModelsAndConfigTest {
         assertEquals(setOf("lunacd"), legacyGrouped.keys)
         assertEquals(listOf("sel-l3"), legacyGrouped["lunacd"]?.map { it.selectionId })
     }
+
+    @Test
+    fun bridgeSiteStatusDecodesOptionalRecentOnlyFlag() {
+        val status = json.decodeFromString<BridgeStatusResponse>(
+            """
+            {
+              "ok": true,
+              "version": "2.4",
+              "sites": [
+                {"id":"pthive","name":"PTHive","enabled":true,"ok":true,"recent_only":true},
+                {"id":"lunacd","name":"LunaCD","enabled":true,"ok":true,"recent_only":false},
+                {"id":"1ptba","name":"1PTBA","enabled":true,"ok":true}
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, status.sites[0].recentOnly)
+        assertEquals(false, status.sites[1].recentOnly)
+        assertNull(status.sites[2].recentOnly)
+    }
 }

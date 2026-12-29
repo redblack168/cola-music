@@ -13,6 +13,7 @@ data class BridgeSiteStatus(
     val mode: String? = null,
     @SerialName("phone_only") val phoneOnly: Boolean = false,
     @SerialName("fl_tokens") val flTokens: Int? = null,
+    @SerialName("recent_only") val recentOnly: Boolean? = null,
 ) {
     /**
      * True when this site is reported as phone-browser-only backup (explicit `phone_only`/`mode`,
@@ -154,8 +155,11 @@ data class ColaJob(
     private val normalizedState: String
         get() = state.trim().lowercase()
 
+    val isIndexing: Boolean
+        get() = normalizedState == "indexing"
+
     val isActive: Boolean
-        get() = normalizedState == "queued" || normalizedState == "downloading" || normalizedState == "indexing"
+        get() = normalizedState == "queued" || normalizedState == "downloading" || isIndexing
 
     val isReady: Boolean
         get() = normalizedState == "ready" ||
