@@ -576,4 +576,128 @@ class BridgeModelsAndConfigTest {
         inbox.consume(first.id)
         assertNull(inbox.pending.value)
     }
+
+    @Test
+    fun ptSearchResponseParsesSiteResultsFallsBackToGroupByAndMatchesSiteErrorsByIdOrDisplayName() {
+        val withSiteResults = json.decodeFromString<PtSearchResponse>(
+            """
+            {
+              "query": "夜曲",
+              "results": [
+                {"site_id":"mteam","site_name":"M-Team","torrent_id":"m1","title":"夜曲 24bit","selection_id":"sel-m1"},
+                {"site_id":"dic","site_name":"DIC Music","torrent_id":"d1","title":"夜曲 FLAC","selection_id":"sel-d1","will_use_coupon":true,"is_freeleech":false,"coupon_note":"可使用令牌"}
+              ],
+              "site_results": {
+                "mteam": [
+                  {"site_id":"mteam","site_name":"M-Team","torrent_id":"m1","title":"夜曲 24bit","selection_id":"sel-m1"}
+                ],
+                "dic": [
+                  {"site_id":"dic","site_name":"DIC Music","torrent_id":"d1","title":"夜曲 FLAC","selection_id":"sel-d1","will_use_coupon":true}
+                ],
+                "1ptba": [
+                  {"site_id":"1ptba","site_name":"1PTBA","torrent_id":"p1","title":"夜曲 1PTBA","selection_id":"sel-p1"}
+                ],
+                "52pt": []
+              },
+              "site_errors": {
+                "52PT": "站点暂时超时",
+                "dic": "令牌余量未知"
+              }
+            }
+            """.trimIndent(),
+        )
+        val resolved = withSiteResults.resolvedSiteResults()
+        assertEquals(listOf("sel-m1"), resolved["mteam"]?.map { it.selectionId })
+        assertEquals(listOf("sel-d1"), resolved["dic"]?.map { it.selectionId })
+        assertEquals(listOf("sel-p1"), resolved["1ptba"]?.map { it.selectionId })
+        assertEquals(emptyList<PtTorrentCandidate>(), resolved["52pt"])
+        assertEquals("站点暂时超时", withSiteResults.siteErrorFor("52pt", "52PT"))
+        assertEquals("令牌余量未知", withSiteResults.siteErrorFor("dic", "DIC Music"))
+        assertNull(withSiteResults.siteErrorFor("mteam", "M-Team"))
+
+        // Older server without site_results falls back to results.groupBy(siteId)
+        val legacy = json.decodeFromString<PtSearchResponse>(
+            """
+            {
+              "query": "晴天",
+              "results": [
+                {"site_id":"MTeam","site_name":"M-Team","torrent_id":"m2","title":"晴天 FLAC","selection_id":"sel-m2"},
+                {"site_id":"1ptba","site_name":"1PTBA","torrent_id":"p2","title":"晴天 CD","selection_id":"sel-p2"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertTrue(legacy.siteResults.isEmpty())
+        val fallback = legacy.resolvedSiteResults()
+        assertEquals(listOf("sel-m2"), fallback["mteam"]?.map { it.selectionId })
+        assertEquals(listOf("sel-p2"), fallback["1ptba"]?.map { it.selectionId })
+        assertNull(fallback["52pt"])
+    }
+
+    @Test
+    fun selectDownloadWithCouponSendsExactUseCouponTrueBodyAndNeverRetriesOrFallsBackOnError() = runTest {
+        val capturedBodies = mutableListOf<String>()
+        val capturedConfirmHeaders = mutableListOf<String?>()
+        var returnCode = 202
+        var returnBody = """{"id":"job-dic-1","state":"queued","name":"DIC Album","progress":0.0,"tracks":[]}"""
+        var redirectLocation: String? = null
+
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                capturedConfirmHeaders += req.header("X-Cola-Confirm")
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                capturedBodies += buf.readUtf8()
+                val builder = Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(returnCode)
+                    .message("Mock")
+                if (redirectLocation != null) {
+                    builder.header("Location", redirectLocation!!)
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                } else {
+                    builder.body(returnBody.toResponseBody("application/json".toMediaType()))
+                }
+                builder.build()
+            }
+            .build()
+
+        val store = mockk<BridgeConfigStore>()
+        every { store.current() } returns BridgeConfig(
+            baseUrl = "https://bridge.example.local:8765",
+            apiKey = "secret-dic-key",
+            enabled = true,
+        )
+        val client = BridgeClient(mockHttp, json, store)
+
+        // Normal selectDownload preserves exact legacy body without use_coupon
+        val normalRes = client.selectDownload("sel-normal-1") as Outcome.Success
+        assertEquals("job-dic-1", normalRes.value.id)
+        assertEquals("""{"selection_id":"sel-normal-1"}""", capturedBodies.last())
+        assertEquals("1", capturedConfirmHeaders.last())
+
+        // Dedicated selectDownloadWithCoupon sends exact {"selection_id":"...","use_coupon":true}
+        val couponRes = client.selectDownloadWithCoupon("sel-dic-99") as Outcome.Success
+        assertEquals("job-dic-1", couponRes.value.id)
+        assertEquals("""{"selection_id":"sel-dic-99","use_coupon":true}""", capturedBodies.last())
+        assertEquals("1", capturedConfirmHeaders.last())
+
+        // Server rejects stale/unavailable token -> surfaces detail, ZERO retries, ZERO silent regular fallback
+        val countBeforeError = capturedBodies.size
+        returnCode = 409
+        returnBody = """{"detail":"DIC 免费令牌已耗尽或已失效"}"""
+        val errRes = client.selectDownloadWithCoupon("sel-dic-stale") as Outcome.Failure
+        assertEquals(countBeforeError + 1, capturedBodies.size)
+        assertEquals("""{"selection_id":"sel-dic-stale","use_coupon":true}""", capturedBodies.last())
+        assertEquals("DIC 免费令牌已耗尽或已失效", errRes.message)
+        assertFalse((errRes.message ?: "").contains("secret-dic-key"))
+
+        // Redirects on coupon POST are rejected
+        returnCode = 302
+        redirectLocation = "/api/v1/cola/select"
+        val redirRes = client.selectDownloadWithCoupon("sel-dic-redir") as Outcome.Failure
+        assertFalse((redirRes.message ?: "").contains("secret-dic-key"))
+    }
 }

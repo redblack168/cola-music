@@ -86,6 +86,8 @@ class SearchViewModelLocalFirstTest {
 
         every { repo.selectedMusicFolderId } returns MutableStateFlow(null)
         every { history.recent } returns MutableStateFlow(emptyList())
+        every { history.rememberHistory } returns MutableStateFlow(true)
+        every { history.currentEpoch() } returns 0L
         every { controller.currentSong } returns MutableStateFlow(null)
         every { bridgeConfigStore.config } returns MutableStateFlow(BridgeConfig(enabled = false))
         every { bridgeConfigStore.current() } returns BridgeConfig(enabled = false)
@@ -1030,5 +1032,289 @@ class SearchViewModelLocalFirstTest {
         coVerify(exactly = 1) { bridgeClient.importTorrent(any()) }
         assertEquals(listOf("imp-handoff"), vm1.state.value.colaJobs.map { it.id })
         assertNull(vm1.state.value.fnosActionError)
+    }
+
+    @Test
+    fun fourSourceTabsFilterLocallyWithoutExtraNetworkCallsOrAutoQueueing() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.2",
+                manualImport = true,
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true, flTokens = 12),
+                    BridgeSiteStatus("1ptba", "1PTBA", enabled = true, ok = true),
+                    BridgeSiteStatus("52pt", "52PT", enabled = true, ok = false, message = "离线"),
+                ),
+            ),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val mt1 = PtTorrentCandidate("mteam", "M-Team", "m1", "叶惠美 24bit", qualityBadge = "24bit FLAC", selectionId = "sel-m1")
+        val dic1 = PtTorrentCandidate("dic", "DIC Music", "d1", "叶惠美 DIC FLAC", qualityBadge = "FLAC", selectionId = "sel-d1", willUseCoupon = true)
+        val mt2 = PtTorrentCandidate("mteam", "M-Team", "m2", "叶惠美 CD", qualityBadge = "FLAC", selectionId = "sel-m2")
+        val ptba1 = PtTorrentCandidate("1ptba", "1PTBA", "p1", "叶惠美 1PTBA 独有", qualityBadge = "FLAC", selectionId = "sel-p1")
+        val dic2 = PtTorrentCandidate("dic", "DIC Music", "d2", "叶惠美 DIC 独有", qualityBadge = "FLAC", selectionId = "sel-d2")
+
+        coEvery { bridgeClient.search("叶惠美") } returns Outcome.Success(
+            PtSearchResponse(
+                query = "叶惠美",
+                results = listOf(mt1, dic1, mt2),
+                siteResults = mapOf(
+                    "mteam" to listOf(mt1, mt2),
+                    "dic" to listOf(dic1, dic2),
+                    "1ptba" to listOf(ptba1),
+                    "52pt" to emptyList(),
+                ),
+                siteErrors = mapOf("52PT" to "请求超时"),
+            ),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+        assertEquals(12, vm.state.value.dicFlTokens)
+
+        vm.updateQuery("叶惠美")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // Default ALL tab shows global top 3 and preselects best compatible release once
+        assertEquals(SourceFilter.ALL, vm.state.value.selectedSourceFilter)
+        assertEquals(listOf("sel-m1", "sel-d1", "sel-m2"), vm.state.value.visiblePtResults.map { it.selectionId })
+        assertEquals(listOf("sel-m1"), vm.state.value.selectedQueue.map { it.selectionId })
+        // DIC is enabled & ok on NAS -> phone manual links stay hidden!
+        assertFalse(vm.state.value.isDicManualFallbackNeeded)
+
+        // Switching to 1PTBA surfaces its own hit even though it wasn't in global top 3,
+        // makes ZERO extra network calls, and NEVER auto-queues it.
+        vm.selectSourceFilter(SourceFilter.ONE_PTBA)
+        assertEquals(listOf("sel-p1"), vm.state.value.visiblePtResults.map { it.selectionId })
+        assertEquals(listOf("sel-m1"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // Switching to DIC shows DIC's own hits
+        vm.selectSourceFilter(SourceFilter.DIC)
+        assertEquals(listOf("sel-d1", "sel-d2"), vm.state.value.visiblePtResults.map { it.selectionId })
+        assertFalse(vm.state.value.isDicManualFallbackNeeded)
+
+        // Switching to 52PT shows empty results + matched site error
+        vm.selectSourceFilter(SourceFilter.FIFTY_TWO_PT)
+        assertTrue(vm.state.value.visiblePtResults.isEmpty())
+        assertEquals("请求超时", vm.state.value.siteErrorFor(SourceFilter.FIFTY_TWO_PT))
+
+        // Exactly ONE bridge search network call served all four tabs
+        coVerify(exactly = 1) { bridgeClient.search("叶惠美") }
+    }
+
+    @Test
+    fun dicFreeleechCouponOptInRoutesToDedicatedEndpointAndNeverSilentlyFallsBackOnError() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.2",
+                manualImport = true,
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true, flTokens = 5),
+                ),
+            ),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val dicEligible = PtTorrentCandidate(
+            siteId = "dic",
+            siteName = "DIC Music",
+            torrentId = "d-10",
+            title = "晴天 DIC FLAC",
+            qualityBadge = "FLAC",
+            selectionId = "sel-dic-elig",
+            isFreeleech = false,
+            willUseCoupon = true,
+            couponNote = "可用 1 张免费令牌",
+        )
+        val dicEligibleRefreshed = dicEligible.copy(selectionId = "sel-dic-elig-v2")
+        val dicFree = PtTorrentCandidate(
+            siteId = "dic",
+            siteName = "DIC Music",
+            torrentId = "d-11",
+            title = "晴天 DIC Free",
+            qualityBadge = "FLAC",
+            selectionId = "sel-dic-free",
+            isFreeleech = true,
+            willUseCoupon = false,
+        )
+        val mteamItem = PtTorrentCandidate(
+            siteId = "mteam",
+            siteName = "M-Team",
+            torrentId = "m-10",
+            title = "晴天 M-Team FLAC",
+            qualityBadge = "24bit FLAC",
+            selectionId = "sel-mteam",
+            willUseCoupon = true, // Even if set on non-DIC, must NEVER use coupon!
+        )
+
+        coEvery { bridgeClient.search("晴天") } returnsMany listOf(
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "晴天",
+                    results = listOf(mteamItem, dicEligible, dicFree),
+                    siteResults = mapOf("mteam" to listOf(mteamItem), "dic" to listOf(dicEligible, dicFree)),
+                ),
+            ),
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "晴天",
+                    results = listOf(mteamItem, dicFree),
+                    // Refreshed DIC candidate only in site_results (still reconciles stale selection_id!)
+                    siteResults = mapOf("mteam" to listOf(mteamItem), "dic" to listOf(dicEligibleRefreshed, dicFree)),
+                ),
+            ),
+        )
+        coEvery { bridgeClient.selectDownload("sel-mteam") } returns Outcome.Success(
+            ColaJob("j-m", "queued", "M-Team Job", 0f),
+        )
+        coEvery { bridgeClient.selectDownload("sel-dic-free") } returns Outcome.Success(
+            ColaJob("j-df", "queued", "DIC Free Job", 0f),
+        )
+        coEvery { bridgeClient.selectDownloadWithCoupon("sel-dic-elig-v2") } returns Outcome.Failure(
+            IllegalStateException("409"),
+            "免费令牌已失效或不足",
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // mteamItem was auto-preselected; manually add dicEligible and dicFree
+        vm.togglePtSelection(dicEligible)
+        vm.togglePtSelection(dicFree)
+
+        val queue = vm.state.value.selectedQueue
+        val qMteam = queue.first { it.selectionId == "sel-mteam" }
+        val qDicElig = queue.first { it.selectionId == "sel-dic-elig" }
+        val qDicFree = queue.first { it.selectionId == "sel-dic-free" }
+
+        assertFalse(qMteam.canToggleCoupon)
+        assertFalse(qMteam.useCoupon)
+        assertTrue(qDicElig.canToggleCoupon)
+        assertTrue(qDicElig.useCoupon) // Eligible DIC defaults ON
+        assertFalse(qDicFree.canToggleCoupon) // Already free -> no coupon needed
+        assertFalse(qDicFree.useCoupon)
+
+        // User turns coupon OFF, then re-searches -> stale token replaced in-place from site_results
+        // AND user's explicit useCoupon=false choice is preserved!
+        vm.toggleSelectedItemCoupon("sel-dic-elig")
+        assertFalse(vm.state.value.selectedQueue.first { it.selectionId == "sel-dic-elig" }.useCoupon)
+        vm.searchPt()
+        advanceUntilIdle()
+        val reconciled = vm.state.value.selectedQueue.first { it.selectionId == "sel-dic-elig-v2" }
+        assertFalse(reconciled.useCoupon)
+        assertEquals(3, vm.state.value.selectedQueue.size)
+
+        // User turns coupon back ON inside confirmation
+        vm.toggleSelectedItemCoupon("sel-dic-elig-v2")
+        assertTrue(vm.state.value.selectedQueue.first { it.selectionId == "sel-dic-elig-v2" }.useCoupon)
+
+        // Confirm batch: mteam + dicFree use selectDownload; dicElig uses selectDownloadWithCoupon.
+        // When dicElig fails, ZERO retry and ZERO silent regular fallback to selectDownload!
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-mteam") }
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-dic-free") }
+        coVerify(exactly = 1) { bridgeClient.selectDownloadWithCoupon("sel-dic-elig-v2") }
+        coVerify(exactly = 0) { bridgeClient.selectDownload("sel-dic-elig-v2") }
+
+        val summary = vm.state.value.lastBatchSummary!!
+        assertEquals(2, summary.succeededNames.size)
+        assertEquals(1, summary.failures.size)
+        assertTrue(summary.failures.first().second.contains("免费令牌"))
+        // Failed DIC item remains in queue so user can explicitly uncheck coupon and retry if desired
+        assertEquals(listOf("sel-dic-elig-v2"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // User explicitly unchecks coupon and resubmits -> now calls regular selectDownload once
+        coEvery { bridgeClient.selectDownload("sel-dic-elig-v2") } returns Outcome.Success(
+            ColaJob("j-d-reg", "queued", "DIC Regular", 0f),
+        )
+        vm.toggleSelectedItemCoupon("sel-dic-elig-v2")
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-dic-elig-v2") }
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+    }
+
+    @Test
+    fun typingAndRefreshNeverRecordHistoryAndDeleteDuringInFlightPtSearchBlocksLateReAdd() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(BridgeStatusResponse(ok = true, version = "2.2"))
+        coEvery { repo.search("晴天") } returns Outcome.Success(
+            SearchResult(
+                emptyList(),
+                emptyList(),
+                listOf(Song(id = "s1", title = "晴天", album = "叶惠美", albumId = "a1", artist = "周杰伦", artistId = "ar1", duration = 269)),
+            ),
+        )
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = false, count = 1, supported = true),
+        )
+        coEvery { bridgeClient.search("晴天") } coAnswers {
+            delay(1_000L)
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "晴天",
+                    results = listOf(PtTorrentCandidate("mteam", "M-Team", "m1", "晴天 FLAC", selectionId = "sel-1")),
+                ),
+            )
+        }
+
+        val vm = createVm()
+        // History is collapsed by default
+        assertFalse(vm.state.value.historyExpanded)
+
+        // Typing & completing local/remote search MUST NOT record history
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+        coVerify(exactly = 0) { history.record(any(), any()) }
+
+        // Refreshing library MUST NOT record history
+        vm.scanAndRefresh()
+        advanceUntilIdle()
+        coVerify(exactly = 0) { history.record(any(), any()) }
+
+        // Deliberate submitQuery records once
+        vm.submitQuery()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { history.record("晴天", any()) }
+
+        // Start slow PT search, then clear/delete history before response arrives -> late response must NOT re-add
+        vm.searchPt()
+        advanceTimeBy(200L)
+        runCurrent()
+        vm.removeRecent("晴天")
+        advanceUntilIdle()
+
+        // Still only the 1 earlier submitQuery call; late PT search skipped recording due to historyMutationGen guard
+        coVerify(exactly = 1) { history.record("晴天", any()) }
     }
 }
