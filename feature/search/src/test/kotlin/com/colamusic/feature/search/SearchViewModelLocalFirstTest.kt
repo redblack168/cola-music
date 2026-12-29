@@ -1317,4 +1317,116 @@ class SearchViewModelLocalFirstTest {
         // Still only the 1 earlier submitQuery call; late PT search skipped recording due to historyMutationGen guard
         coVerify(exactly = 1) { history.record("晴天", any()) }
     }
+
+    @Test
+    fun eachPtSiteShowsTopTenResultsWhileAllShowsTopThree() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.2", selectedDownload = true),
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val mteamTwelve = (1..12).map { i ->
+            PtTorrentCandidate(
+                siteId = "mteam",
+                siteName = "M-Team",
+                torrentId = "m-$i",
+                title = "M-Team Release #$i",
+                qualityBadge = "FLAC",
+                selectionId = "sel-m-$i",
+            )
+        }
+        val dicTwelve = (1..12).map { i ->
+            PtTorrentCandidate(
+                siteId = "dic",
+                siteName = "DIC Music",
+                torrentId = "d-$i",
+                title = "DIC Release #$i",
+                qualityBadge = "FLAC",
+                selectionId = "sel-d-$i",
+            )
+        }
+        coEvery { bridgeClient.search("七里香") } returns Outcome.Success(
+            PtSearchResponse(
+                query = "七里香",
+                results = mteamTwelve.take(5),
+                siteResults = mapOf(
+                    "mteam" to mteamTwelve,
+                    "dic" to dicTwelve,
+                    "1ptba" to emptyList(),
+                    "52pt" to emptyList(),
+                ),
+            ),
+        )
+
+        val vm = createVm()
+        vm.updateQuery("七里香")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // Global ALL defaults to top 3
+        assertEquals(3, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+
+        // Switching to M-Team shows top 10 directly
+        vm.selectSourceFilter(SourceFilter.MTEAM)
+        assertEquals(10, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+        vm.toggleShowAllPtResults()
+        assertEquals(12, vm.state.value.visiblePtResults.size)
+
+        // Switching to DIC resets expansion and shows top 10 directly
+        vm.selectSourceFilter(SourceFilter.DIC)
+        assertEquals(10, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+    }
+
+    @Test
+    fun completedDownloadTasksDisappearFromActiveCountAndVisibleTaskList() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.2", selectedDownload = true),
+        )
+
+        val activeMteam = ColaJob(id = "j-mt", state = "downloading", name = "M-Team Album FLAC", progress = 0.65f)
+        val finishedMteam = ColaJob(id = "j-mt", state = "ready", name = "M-Team Album FLAC", progress = 1.0f)
+        val completedVariant = ColaJob(id = "j-done", state = "completed", name = "Done Album", progress = 1.0f)
+        val failedJob = ColaJob(id = "j-err", state = "error", name = "Failed Job", progress = 0f, detail = "超时")
+
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(activeMteam, completedVariant)),
+            Outcome.Success(listOf(finishedMteam, completedVariant)),
+            Outcome.Success(listOf(finishedMteam, failedJob)),
+        )
+
+        val vm = createVm()
+        vm.toggleColaTasks(true)
+        advanceUntilIdle()
+
+        // Completed job is already hidden; only active M-Team download shows and counts as 1
+        assertEquals(1, vm.state.value.activeColaJobCount)
+        assertEquals(listOf("j-mt"), vm.state.value.visibleColaJobs.map { it.id })
+        assertTrue(vm.state.value.colaTasksOpen)
+
+        // Once M-Team finishes -> disappears completely, active count drops to 0, panel auto-closes
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        assertEquals(0, vm.state.value.activeColaJobCount)
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+        assertFalse(vm.state.value.colaTasksOpen)
+        assertEquals("下载已完成并加入曲库", vm.state.value.actionBanner)
+
+        // Error job can be dismissed manually
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        assertEquals(listOf("j-err"), vm.state.value.visibleColaJobs.map { it.id })
+        assertEquals(0, vm.state.value.activeColaJobCount)
+        vm.dismissColaJob("j-err")
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+    }
 }

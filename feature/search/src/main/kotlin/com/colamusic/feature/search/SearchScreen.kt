@@ -214,7 +214,7 @@ fun SearchScreen(
             }
             // Collapsible download tasks toggle (hidden by default)
             if (state.bridgeConfigured) {
-                val badgeCount = state.activeColaJobCount.takeIf { it > 0 } ?: state.readyColaJobCount
+                val badgeCount = state.activeColaJobCount
                 Surface(
                     onClick = { vm.toggleColaTasks() },
                     shape = RoundedCornerShape(18.dp),
@@ -430,7 +430,7 @@ fun SearchScreen(
             if (state.bridgeConfigured && state.colaTasksOpen) {
                 item(key = "download-tasks-panel") {
                     DownloadTasksSectionCard(
-                        jobs = state.colaJobs,
+                        jobs = state.visibleColaJobs,
                         loading = state.colaJobsLoading,
                         error = state.colaJobsError,
                         scanning = state.scanning,
@@ -438,6 +438,7 @@ fun SearchScreen(
                         onRefreshJobs = { vm.refreshColaJobs() },
                         onScanLibrary = vm::scanAndRefresh,
                         onPlayTrack = { track -> vm.playReadyTrack(track, onOpenNowPlaying) },
+                        onDismissJob = vm::dismissColaJob,
                         onDismiss = { vm.toggleColaTasks(false) },
                     )
                 }
@@ -1053,7 +1054,7 @@ private fun ExtendedSourcesPanel(
                             ) {
                                 TextButton(onClick = onToggleShowAll) {
                                     Text(
-                                        if (state.ptShowAllResults) "仅看前 ${SearchViewModel.TOP_PT_RESULTS_LIMIT} 项"
+                                        if (state.ptShowAllResults) "仅看前 ${state.activeSourceResultLimit} 项"
                                         else "展开其余 ${state.hiddenPtResultCount} 项",
                                         style = MaterialTheme.typography.labelMedium,
                                     )
@@ -1557,6 +1558,7 @@ private fun DownloadTasksSectionCard(
     onRefreshJobs: () -> Unit,
     onScanLibrary: () -> Unit,
     onPlayTrack: (ColaTrackRef) -> Unit,
+    onDismissJob: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     Surface(
@@ -1602,7 +1604,7 @@ private fun DownloadTasksSectionCard(
                 Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             } else if (jobs.isEmpty() && !loading) {
                 Text(
-                    "暂无下载任务。",
+                    "暂无进行中的下载任务。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1617,6 +1619,7 @@ private fun DownloadTasksSectionCard(
                         playingTrackId = playingTrackId,
                         onScanLibrary = onScanLibrary,
                         onPlayTrack = onPlayTrack,
+                        onDismissJob = { onDismissJob(job.id) },
                     )
                 }
             }
@@ -1631,13 +1634,15 @@ private fun DownloadJobItem(
     playingTrackId: String?,
     onScanLibrary: () -> Unit,
     onPlayTrack: (ColaTrackRef) -> Unit,
+    onDismissJob: () -> Unit,
 ) {
-    val (statusLabel, badgeContainer, badgeContent) = when (job.state) {
+    val (statusLabel, badgeContainer, badgeContent) = when (job.state.trim().lowercase()) {
         "queued" -> Triple("排队中", MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
         "downloading" -> Triple("下载中", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
         "indexing" -> Triple("正在加入曲库", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
-        "ready" -> Triple("可播放", MaterialTheme.colorScheme.primary.copy(alpha = 0.16f), MaterialTheme.colorScheme.primary)
-        "error" -> Triple("下载失败", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+        "ready", "completed", "done", "finished", "seeding" ->
+            Triple("可播放", MaterialTheme.colorScheme.primary.copy(alpha = 0.16f), MaterialTheme.colorScheme.primary)
+        "error", "failed" -> Triple("下载失败", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
         else -> Triple(job.state, MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
@@ -1645,7 +1650,7 @@ private fun DownloadJobItem(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 job.name.ifBlank { "下载任务 ${job.id}" },
@@ -1656,6 +1661,17 @@ private fun DownloadJobItem(
                 modifier = Modifier.weight(1f),
             )
             SmallBadge(text = statusLabel, container = badgeContainer, content = badgeContent)
+            IconButton(
+                onClick = onDismissJob,
+                modifier = Modifier.size(24.dp),
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "隐藏任务",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
         }
 
         if (job.isActive) {

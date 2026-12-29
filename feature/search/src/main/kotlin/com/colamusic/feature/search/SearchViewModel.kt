@@ -754,6 +754,18 @@ class SearchViewModel @Inject constructor(
         }
     }
 
+    fun dismissColaJob(jobId: String) {
+        if (jobId.isBlank()) return
+        _state.update { cur ->
+            val nextDismissed = cur.dismissedColaJobIds + jobId
+            val remainingVisible = cur.colaJobs.filterNot { it.isReady || it.id in nextDismissed }
+            cur.copy(
+                dismissedColaJobIds = nextDismissed,
+                colaTasksOpen = if (remainingVisible.isEmpty()) false else cur.colaTasksOpen,
+            )
+        }
+    }
+
     fun refreshColaJobs(silentNotSupported: Boolean = false) {
         if (!bridgeConfigStore.current().isConfigured) return
         viewModelScope.launch {
@@ -765,11 +777,25 @@ class SearchViewModel @Inject constructor(
         _state.update { it.copy(colaJobsLoading = true, colaJobsError = null) }
         when (val outcome = withContext(ioDispatcher) { bridgeClient.listColaJobs() }) {
             is Outcome.Success -> {
+                val fresh = outcome.value
+                val freshIds = fresh.mapTo(HashSet()) { it.id }
                 _state.update { cur ->
+                    val prevActiveIds = cur.visibleColaJobs.filter { it.isActive }.mapTo(HashSet()) { it.id }
+                    val newlyCompleted = fresh.any { it.id in prevActiveIds && it.isReady }
+                    val keptDismissed = cur.dismissedColaJobIds.filterTo(HashSet()) { it in freshIds }
+                    val nextVisible = fresh.filterNot { it.isReady || it.id in keptDismissed }
+                    val shouldAutoClose = newlyCompleted && nextVisible.isEmpty()
                     cur.copy(
                         colaJobsLoading = false,
-                        colaJobs = outcome.value,
+                        colaJobs = fresh,
+                        dismissedColaJobIds = keptDismissed,
                         colaJobsError = null,
+                        colaTasksOpen = if (shouldAutoClose) false else cur.colaTasksOpen,
+                        actionBanner = if (newlyCompleted && cur.actionBanner == null) {
+                            "下载已完成并加入曲库"
+                        } else {
+                            cur.actionBanner
+                        },
                     )
                 }
             }
@@ -1152,6 +1178,7 @@ class SearchViewModel @Inject constructor(
         internal const val LOCAL_DEBOUNCE_MS = 60L
         internal const val REMOTE_DEBOUNCE_MS = 250L
         internal const val TOP_PT_RESULTS_LIMIT = 3
+        internal const val SITE_PT_RESULTS_LIMIT = 10
         internal const val MAX_TORRENT_BATCH = 10
         internal const val JOB_POLL_INTERVAL_MS = 4_000L
         internal const val MAX_JOB_POLL_CYCLES = 45
@@ -1361,6 +1388,7 @@ data class SearchState(
     // Accessible collapsible download tasks (GET /api/v1/cola/jobs)
     val colaTasksOpen: Boolean = false,
     val colaJobs: List<ColaJob> = emptyList(),
+    val dismissedColaJobIds: Set<String> = emptySet(),
     val colaJobsLoading: Boolean = false,
     val colaJobsError: String? = null,
     val playingTrackId: String? = null,
@@ -1368,8 +1396,12 @@ data class SearchState(
 ) {
     val busy: Boolean get() = localBusy || remoteBusy
 
-    val hasActiveColaJobs: Boolean get() = colaJobs.any { it.isActive }
-    val activeColaJobCount: Int get() = colaJobs.count { it.isActive }
+    /** Completed/ready tasks disappear automatically from the active task panel. */
+    val visibleColaJobs: List<ColaJob>
+        get() = colaJobs.filterNot { it.isReady || it.id in dismissedColaJobIds }
+
+    val hasActiveColaJobs: Boolean get() = visibleColaJobs.any { it.isActive }
+    val activeColaJobCount: Int get() = visibleColaJobs.count { it.isActive }
     val readyColaJobCount: Int get() = colaJobs.count { it.isReady }
 
     /** Candidates for the currently selected filter tab (global `results` or per-provider `site_results`). */
@@ -1379,12 +1411,20 @@ data class SearchState(
             else -> ptSiteResults[sid].orEmpty()
         }
 
+    /** Global `全部` shows top 3; each individual PT site shows top 10. */
+    val activeSourceResultLimit: Int
+        get() = if (selectedSourceFilter == SourceFilter.ALL) {
+            SearchViewModel.TOP_PT_RESULTS_LIMIT
+        } else {
+            SearchViewModel.SITE_PT_RESULTS_LIMIT
+        }
+
     val visiblePtResults: List<PtTorrentCandidate>
         get() = if (ptShowAllResults) currentSourceCandidates
-        else currentSourceCandidates.take(SearchViewModel.TOP_PT_RESULTS_LIMIT)
+        else currentSourceCandidates.take(activeSourceResultLimit)
 
     val hiddenPtResultCount: Int
-        get() = (currentSourceCandidates.size - SearchViewModel.TOP_PT_RESULTS_LIMIT).coerceAtLeast(0)
+        get() = (currentSourceCandidates.size - activeSourceResultLimit).coerceAtLeast(0)
 
     fun resultCountFor(filter: SourceFilter): Int = when (val sid = filter.siteId) {
         null -> ptResults.size

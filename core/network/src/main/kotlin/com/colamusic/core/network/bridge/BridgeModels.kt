@@ -137,14 +137,21 @@ data class ColaJob(
     val detail: String? = null,
     val tracks: List<ColaTrackRef> = emptyList(),
 ) {
+    private val normalizedState: String
+        get() = state.trim().lowercase()
+
     val isActive: Boolean
-        get() = state == "queued" || state == "downloading" || state == "indexing"
+        get() = normalizedState == "queued" || normalizedState == "downloading" || normalizedState == "indexing"
 
     val isReady: Boolean
-        get() = state == "ready"
+        get() = normalizedState == "ready" ||
+            normalizedState == "completed" ||
+            normalizedState == "done" ||
+            normalizedState == "finished" ||
+            normalizedState == "seeding"
 
     val isError: Boolean
-        get() = state == "error"
+        get() = normalizedState == "error" || normalizedState == "failed"
 }
 
 @Serializable
