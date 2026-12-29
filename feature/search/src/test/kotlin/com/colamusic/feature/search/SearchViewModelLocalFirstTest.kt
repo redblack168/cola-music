@@ -1317,4 +1317,443 @@ class SearchViewModelLocalFirstTest {
         // Still only the 1 earlier submitQuery call; late PT search skipped recording due to historyMutationGen guard
         coVerify(exactly = 1) { history.record("晴天", any()) }
     }
+
+    @Test
+    fun eachPtSiteShowsTopTenResultsWhileAllShowsTopThree() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.2", selectedDownload = true),
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val mteamTwelve = (1..12).map { i ->
+            PtTorrentCandidate(
+                siteId = "mteam",
+                siteName = "M-Team",
+                torrentId = "m-$i",
+                title = "M-Team Release #$i",
+                qualityBadge = "FLAC",
+                selectionId = "sel-m-$i",
+            )
+        }
+        val dicTwelve = (1..12).map { i ->
+            PtTorrentCandidate(
+                siteId = "dic",
+                siteName = "DIC Music",
+                torrentId = "d-$i",
+                title = "DIC Release #$i",
+                qualityBadge = "FLAC",
+                selectionId = "sel-d-$i",
+            )
+        }
+        coEvery { bridgeClient.search("七里香") } returns Outcome.Success(
+            PtSearchResponse(
+                query = "七里香",
+                results = mteamTwelve.take(5),
+                siteResults = mapOf(
+                    "mteam" to mteamTwelve,
+                    "dic" to dicTwelve,
+                    "1ptba" to emptyList(),
+                    "52pt" to emptyList(),
+                ),
+            ),
+        )
+
+        val vm = createVm()
+        vm.updateQuery("七里香")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // Global ALL defaults to top 3
+        assertEquals(3, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+
+        // Switching to M-Team shows top 10 directly
+        vm.selectSourceFilter(SourceFilter.MTEAM)
+        assertEquals(10, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+        vm.toggleShowAllPtResults()
+        assertEquals(12, vm.state.value.visiblePtResults.size)
+
+        // Switching to DIC resets expansion and shows top 10 directly
+        vm.selectSourceFilter(SourceFilter.DIC)
+        assertEquals(10, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+    }
+
+    @Test
+    fun completedDownloadTasksDisappearFromActiveCountAndVisibleTaskList() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.2", selectedDownload = true),
+        )
+
+        val activeMteam = ColaJob(id = "j-mt", state = "downloading", name = "M-Team Album FLAC", progress = 0.65f)
+        val finishedMteam = ColaJob(id = "j-mt", state = "ready", name = "M-Team Album FLAC", progress = 1.0f)
+        val completedVariant = ColaJob(id = "j-done", state = "completed", name = "Done Album", progress = 1.0f)
+        val failedJob = ColaJob(id = "j-err", state = "error", name = "Failed Job", progress = 0f, detail = "超时")
+
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(activeMteam, completedVariant)),
+            Outcome.Success(listOf(finishedMteam, completedVariant)),
+            Outcome.Success(listOf(finishedMteam, failedJob)),
+        )
+
+        val vm = createVm()
+        vm.toggleColaTasks(true)
+        advanceUntilIdle()
+
+        // Completed job is already hidden; only active M-Team download shows and counts as 1
+        assertEquals(1, vm.state.value.activeColaJobCount)
+        assertEquals(listOf("j-mt"), vm.state.value.visibleColaJobs.map { it.id })
+        assertTrue(vm.state.value.colaTasksOpen)
+
+        // Once M-Team finishes -> disappears completely, active count drops to 0, panel auto-closes
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        assertEquals(0, vm.state.value.activeColaJobCount)
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+        assertFalse(vm.state.value.colaTasksOpen)
+        assertTrue((vm.state.value.actionBanner ?: "").contains("M-Team Album FLAC"))
+
+        // Error job can be dismissed manually
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        assertEquals(listOf("j-err"), vm.state.value.visibleColaJobs.map { it.id })
+        assertEquals(0, vm.state.value.activeColaJobCount)
+        vm.dismissColaJob("j-err")
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+    }
+
+    @Test
+    fun failedSelectionsClassifyReasonSupportRefreshRecoveryOverBudgetCheckAndClearFailed() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.2",
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true, flTokens = 1),
+                ),
+            ),
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val mteamExpired = PtTorrentCandidate("mteam", "M-Team", "m1", "旧选择专辑 FLAC", qualityBadge = "FLAC", selectionId = "sel-exp-1", sizeBytes = 300_000_000L)
+        val mteamRefreshed = mteamExpired.copy(selectionId = "sel-exp-2")
+        val dic1 = PtTorrentCandidate("dic", "DIC Music", "d1", "DIC 专辑1", qualityBadge = "FLAC", selectionId = "sel-d1", willUseCoupon = true, sizeBytes = 400_000_000L)
+        val dic2 = PtTorrentCandidate("dic", "DIC Music", "d2", "DIC 专辑2 DSD", qualityBadge = "DSD64", qualityTier = "dsd", selectionId = "sel-d2", willUseCoupon = true, sizeBytes = 500_000_000L)
+
+        coEvery { bridgeClient.search("旧选择") } returnsMany listOf(
+            Outcome.Success(PtSearchResponse(query = "旧选择", results = listOf(mteamExpired, dic1, dic2))),
+            Outcome.Success(PtSearchResponse(query = "旧选择", results = listOf(mteamRefreshed, dic1, dic2))),
+        )
+        coEvery { bridgeClient.selectDownload("sel-exp-1") } returns Outcome.Failure(
+            java.io.IOException("410"),
+            "选项已过期，请重新搜索 (HTTP 410)",
+        )
+        coEvery { bridgeClient.selectDownloadWithCoupon("sel-d1") } returns Outcome.Failure(
+            java.io.IOException("409"),
+            "免费令牌不足",
+        )
+        coEvery { bridgeClient.selectDownloadWithCoupon("sel-d2") } returns Outcome.Success(
+            // Immediately ready on server -> should NOT open an empty active task panel!
+            ColaJob(id = "j-imm", state = "ready", name = "DIC 专辑2 DSD", progress = 1f),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        vm.updateQuery("旧选择")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        vm.togglePtSelection(dic1)
+        vm.togglePtSelection(dic2)
+
+        // Over-budget check: 2 DIC coupons planned vs 1 balance; DSD item flagged incompatible; total bytes summed
+        assertEquals(2, vm.state.value.plannedDicCouponSpend)
+        assertTrue(vm.state.value.isDicCouponOverBudget)
+        assertEquals(1_200_000_000L, vm.state.value.selectedTotalBytes)
+        assertTrue(vm.state.value.selectedQueue.first { it.selectionId == "sel-d2" }.formatIncompatible)
+
+        // Submit batch: sel-d2 succeeds immediately as ready, sel-exp-1 fails as EXPIRED_SELECTION, sel-d1 fails as COUPON_UNAVAILABLE
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+
+        assertFalse(vm.state.value.colaTasksOpen) // Immediate-ready job does not pop open an empty drawer
+        assertEquals(2, vm.state.value.failedSelectionCount)
+        val expItem = vm.state.value.selectedQueue.first { it.selectionId == "sel-exp-1" }
+        val couponItem = vm.state.value.selectedQueue.first { it.selectionId == "sel-d1" }
+        assertEquals(DownloadFailureKind.EXPIRED_SELECTION, expItem.failureKind)
+        assertEquals(DownloadFailureKind.COUPON_UNAVAILABLE, couponItem.failureKind)
+
+        // Toggling coupon off clears the coupon error on sel-d1
+        vm.toggleSelectedItemCoupon("sel-d1")
+        assertNull(vm.state.value.selectedQueue.first { it.selectionId == "sel-d1" }.lastError)
+
+        // Refreshing expired selection re-runs search and replaces sel-exp-1 -> sel-exp-2 with cleared error
+        vm.refreshExpiredSelection(expItem)
+        advanceUntilIdle()
+        val refreshed = vm.state.value.selectedQueue.first { it.selectionId == "sel-exp-2" }
+        assertNull(refreshed.lastError)
+    }
+
+    @Test
+    fun collapsedTaskDrawerStillPollsActiveJobsUntilCompletedAndClearsBadge() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(BridgeStatusResponse(ok = true, version = "2.2", selectedDownload = true))
+
+        val activeJob = ColaJob(id = "j-bg", state = "downloading", name = "范特西 FLAC", progress = 0.8f)
+        val readyJob = ColaJob(id = "j-bg", state = "ready", name = "范特西 FLAC", progress = 1.0f)
+        val errJob = ColaJob(id = "j-bad", state = "error", name = "坏种任务", progress = 0f, detail = "下载超时")
+
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(activeJob, errJob)),
+            Outcome.Success(listOf(readyJob, errJob)),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        // Drawer is CLOSED, yet 1 active job + 1 failed job exist
+        assertFalse(vm.state.value.colaTasksOpen)
+        assertEquals(1, vm.state.value.activeColaJobCount)
+        assertEquals(1, vm.state.value.failedColaJobCount)
+
+        // Background poll runs while drawer is collapsed and clears the finished active job automatically!
+        vm.pollColaJobsWhileActive()
+        assertEquals(0, vm.state.value.activeColaJobCount)
+        assertEquals(listOf("j-bad"), vm.state.value.visibleColaJobs.map { it.id })
+        assertTrue((vm.state.value.actionBanner ?: "").contains("范特西 FLAC"))
+
+        // Clear all failed jobs in one tap
+        vm.clearFailedColaJobs()
+        assertEquals(0, vm.state.value.failedColaJobCount)
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+    }
+
+    @Test
+    fun extraDynamicSourceLunaCdSupportsStatusDiscoveryTopTenSelectionRefreshAndNormalSubmission() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.3",
+                manualImport = true,
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true, flTokens = 8),
+                    BridgeSiteStatus("1ptba", "1PTBA", enabled = true, ok = true),
+                    BridgeSiteStatus("52pt", "52PT", enabled = true, ok = true),
+                    BridgeSiteStatus("  LunaCD ", "  ", enabled = true, ok = true), // normalized ID + fallback name "LunaCD"
+                ),
+            ),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val mteamTop = PtTorrentCandidate("mteam", "M-Team", "m-1", "夜曲 M-Team", qualityBadge = "24bit FLAC", selectionId = "sel-m1")
+        val lunaTwelve = (1..12).map { idx ->
+            PtTorrentCandidate(
+                siteId = "lunacd",
+                siteName = "LunaCD",
+                torrentId = "lc-$idx",
+                title = "夜曲 LunaCD #$idx",
+                qualityBadge = "FLAC 16/44.1k",
+                selectionId = "sel-luna-$idx",
+                willUseCoupon = true, // Non-DIC MUST NEVER enable freeleech coupon!
+            )
+        }
+        val lunaFirstRefreshed = lunaTwelve.first().copy(selectionId = "sel-luna-1-fresh")
+
+        coEvery { bridgeClient.search("夜曲") } returnsMany listOf(
+            // First search: lunacd has empty array -> filter MUST STILL be discoverable!
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "夜曲",
+                    results = listOf(mteamTop),
+                    siteResults = mapOf(
+                        "mteam" to listOf(mteamTop),
+                        "dic" to emptyList(),
+                        "1ptba" to emptyList(),
+                        "52pt" to emptyList(),
+                        "lunacd" to emptyList(),
+                    ),
+                ),
+            ),
+            // Second search: lunacd returns 12 results
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "夜曲",
+                    results = listOf(mteamTop),
+                    siteResults = mapOf(
+                        "mteam" to listOf(mteamTop),
+                        "lunacd" to lunaTwelve,
+                    ),
+                ),
+            ),
+            // Third search: stale selection_id for lc-1 refreshed in-place
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "夜曲",
+                    results = listOf(mteamTop),
+                    siteResults = mapOf(
+                        "mteam" to listOf(mteamTop),
+                        "lunacd" to listOf(lunaFirstRefreshed) + lunaTwelve.drop(1),
+                    ),
+                ),
+            ),
+        )
+        coEvery { bridgeClient.selectDownload(any()) } returns Outcome.Success(
+            ColaJob(id = "j-luna", state = "queued", name = "夜曲 LunaCD #1", progress = 0f),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        // 全部 is always first, followed by all 5 configured sites including normalized LunaCD
+        val filters = vm.state.value.availableSourceFilters
+        assertEquals(listOf(null, "mteam", "dic", "1ptba", "52pt", "lunacd"), filters.map { it.siteId })
+        val lunaFilter = filters.last()
+        assertEquals("LunaCD", lunaFilter.label)
+        assertFalse(lunaFilter.isRecentListingOnly)
+        assertFalse(lunaFilter.isDic)
+        assertTrue(filters.first { it.siteId == "1ptba" }.isRecentListingOnly)
+        assertTrue(filters.first { it.siteId == "52pt" }.isRecentListingOnly)
+
+        // Search 1: empty lunacd array still keeps LunaCD tab visible and empty
+        vm.updateQuery("夜曲")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        vm.selectSourceFilter(lunaFilter)
+        assertTrue(vm.state.value.visiblePtResults.isEmpty())
+        assertFalse(vm.state.value.isDicManualFallbackNeeded)
+        coVerify(exactly = 1) { bridgeClient.search("夜曲") } // switching tab never triggers network
+
+        // Search 2: LunaCD shows full top 10 (with 2 hidden) and never auto-queues another release
+        vm.searchPt()
+        advanceUntilIdle()
+        assertEquals(10, vm.state.value.visiblePtResults.size)
+        assertEquals(2, vm.state.value.hiddenPtResultCount)
+        assertEquals(listOf("sel-m1"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // Select LunaCD #1 -> coupon MUST stay disabled even though willUseCoupon=true
+        vm.togglePtSelection(lunaTwelve.first())
+        val selectedLuna = vm.state.value.selectedQueue.first { it.selectionId == "sel-luna-1" }
+        assertFalse(selectedLuna.canToggleCoupon)
+        assertFalse(selectedLuna.useCoupon)
+
+        // Search 3: stale selection_id refreshes sel-luna-1 -> sel-luna-1-fresh in place
+        vm.searchPt()
+        advanceUntilIdle()
+        assertEquals(listOf("sel-m1", "sel-luna-1-fresh"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // Submit -> LunaCD uses normal selectDownload (NEVER selectDownloadWithCoupon)
+        vm.removeSelectedItem("sel-m1")
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { bridgeClient.selectDownload("sel-luna-1-fresh") }
+        coVerify(exactly = 0) { bridgeClient.selectDownloadWithCoupon(any()) }
+    }
+
+    @Test
+    fun dynamicFiltersHandleOfflineOlderBridgeMalformedSitesErrorsAndRemovedActiveSiteGracefully() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        // 1. Offline / older bridge: status fails, search has NO site_results (legacy results only) + site_errors by display name
+        coEvery { bridgeClient.status() } returnsMany listOf(
+            Outcome.Failure(java.io.IOException("offline"), "无法连接"),
+            Outcome.Success(
+                BridgeStatusResponse(
+                    ok = true,
+                    version = "2.3",
+                    selectedDownload = true,
+                    sites = listOf(
+                        BridgeSiteStatus("   ", "Blank ID", enabled = true, ok = true),
+                        BridgeSiteStatus("\n\t", "Control ID", enabled = true, ok = true),
+                        BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                        BridgeSiteStatus("lunacd", "LunaCD", enabled = true, ok = false, message = "站点维护中"),
+                        BridgeSiteStatus("LUNACD", "Duplicate LunaCD", enabled = true, ok = true),
+                        BridgeSiteStatus("custom_hd", "Custom\tHD   Music", enabled = true, ok = true),
+                    ),
+                ),
+            ),
+            Outcome.Success(
+                BridgeStatusResponse(
+                    ok = true,
+                    version = "2.3",
+                    selectedDownload = true,
+                    // Later refresh removes lunacd completely
+                    sites = listOf(
+                        BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    ),
+                ),
+            ),
+        )
+        val legacyLuna = PtTorrentCandidate("lunacd", "LunaCD", "l-9", "晴天 LunaCD", qualityBadge = "FLAC", selectionId = "sel-l9")
+        coEvery { bridgeClient.search("晴天") } returns Outcome.Success(
+            PtSearchResponse(
+                query = "晴天",
+                results = listOf(legacyLuna),
+                siteResults = emptyMap(), // Older bridge omits site_results!
+                siteErrors = mapOf("LunaCD" to "部分分页超时", " " to "ignored"),
+            ),
+        )
+
+        val vm = createVm()
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // Status failed -> baseline 4 filters preserved + lunacd discovered from legacy results fallback (no duplicate for "LunaCD" error!)
+        val offlineFilters = vm.state.value.availableSourceFilters
+        assertEquals(listOf(null, "mteam", "dic", "1ptba", "52pt", "lunacd"), offlineFilters.map { it.siteId })
+        val lunaFromLegacy = offlineFilters.first { it.siteId == "lunacd" }
+        assertEquals("LunaCD", lunaFromLegacy.label)
+        assertEquals("部分分页超时", vm.state.value.siteErrorFor(lunaFromLegacy))
+        vm.selectSourceFilter(lunaFromLegacy)
+        assertEquals(listOf("sel-l9"), vm.state.value.visiblePtResults.map { it.selectionId })
+
+        // 2. Status recovers with malformed + duplicate + custom 6th site
+        vm.refreshBridgeCapabilitiesAndJobs(includeJobs = false)
+        advanceUntilIdle()
+        val recoveredFilters = vm.state.value.availableSourceFilters
+        assertEquals(listOf(null, "mteam", "lunacd", "custom_hd"), recoveredFilters.map { it.siteId })
+        assertEquals("Custom HD Music", recoveredFilters.first { it.siteId == "custom_hd" }.label)
+        assertEquals("站点维护中", vm.state.value.siteStatusFor(lunaFromLegacy)?.message)
+        assertEquals("lunacd", vm.state.value.selectedSourceFilter.siteId)
+
+        // 3. Clearing search & refreshing status where lunacd is now absent -> active filter falls back to ALL cleanly
+        vm.updateQuery("")
+        advanceUntilIdle()
+        vm.refreshBridgeCapabilitiesAndJobs(includeJobs = false)
+        advanceUntilIdle()
+        assertEquals(listOf(null, "mteam"), vm.state.value.availableSourceFilters.map { it.siteId })
+        assertEquals(SourceFilter.ALL, vm.state.value.selectedSourceFilter)
+    }
 }

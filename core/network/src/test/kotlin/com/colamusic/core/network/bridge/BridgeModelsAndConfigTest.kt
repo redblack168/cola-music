@@ -700,4 +700,70 @@ class BridgeModelsAndConfigTest {
         val redirRes = client.selectDownloadWithCoupon("sel-dic-redir") as Outcome.Failure
         assertFalse((redirRes.message ?: "").contains("secret-dic-key"))
     }
+
+    @Test
+    fun networkFailureAndHttpErrorFormattingAndCompletedJobStatesAreNormalized() {
+        assertTrue(BridgeClient.formatNetworkFailure(java.net.SocketTimeoutException("timed out"), null).contains("超时"))
+        assertTrue(BridgeClient.formatNetworkFailure(java.net.UnknownHostException("nas.local"), null).contains("解析"))
+        assertTrue(BridgeClient.formatNetworkFailure(java.net.ConnectException("refused"), null).contains("连接"))
+        assertTrue(BridgeClient.formatNetworkFailure(javax.net.ssl.SSLException("cert"), null).contains("HTTPS"))
+
+        assertTrue(BridgeClient.formatBridgeError(408, null).contains("超时"))
+        assertTrue(BridgeClient.formatBridgeError(409, null).contains("409"))
+        assertTrue(BridgeClient.formatBridgeError(410, null).contains("过期"))
+        assertTrue(BridgeClient.formatBridgeError(429, null).contains("频繁"))
+        assertTrue(BridgeClient.formatBridgeError(502, null).contains("异常"))
+
+        for (s in listOf("ready", "completed", "done", "finished", "seeding", "imported", "success", "succeeded", "READY")) {
+            val job = ColaJob(id = "j-$s", state = s, name = "Album")
+            assertTrue("Expected $s to be ready", job.isReady)
+            assertFalse("Expected $s not to be active", job.isActive)
+        }
+        assertTrue(ColaJob(id = "j-err", state = "failed", name = "Err").isError)
+    }
+
+    @Test
+    fun ptSearchResponseNormalizesExtraSiteKeysMergesDuplicatesSkipsBlankAndMatchesErrors() {
+        val payload = """
+            {
+              "query": "富士山下",
+              "results": [
+                {"site_id":"  LunaCD ","site_name":"LunaCD","torrent_id":"l1","title":"富士山下 FLAC","selection_id":"sel-l1"}
+              ],
+              "site_results": {
+                "  ": [],
+                "\t\n": [],
+                "LunaCD": [
+                  {"site_id":"lunacd","site_name":"LunaCD","torrent_id":"l1","title":"富士山下 FLAC","selection_id":"sel-l1"}
+                ],
+                " lunacd ": [
+                  {"site_id":"lunacd","site_name":"LunaCD","torrent_id":"l2","title":"富士山下 24bit","selection_id":"sel-l2"}
+                ],
+                "empty_extra": []
+              },
+              "site_errors": {
+                " LunaCD ": "站点响应超时",
+                " ": "ignored"
+              }
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString<PtSearchResponse>(payload)
+        val resolved = parsed.resolvedSiteResults()
+        assertEquals(setOf("lunacd", "empty_extra"), resolved.keys)
+        assertEquals(listOf("sel-l1", "sel-l2"), resolved["lunacd"]?.map { it.selectionId })
+        assertEquals(emptyList<PtTorrentCandidate>(), resolved["empty_extra"])
+        assertEquals("站点响应超时", parsed.siteErrorFor("lunacd", "LunaCD"))
+
+        // Older server without site_results drops blank site_id entries and groups valid extra site
+        val legacy = PtSearchResponse(
+            query = "富士山下",
+            results = listOf(
+                PtTorrentCandidate("   ", "", "bad", "Malformed"),
+                PtTorrentCandidate(" LunaCD ", "LunaCD", "l3", "富士山下 CD", selectionId = "sel-l3"),
+            ),
+        )
+        val legacyGrouped = legacy.resolvedSiteResults()
+        assertEquals(setOf("lunacd"), legacyGrouped.keys)
+        assertEquals(listOf("sel-l3"), legacyGrouped["lunacd"]?.map { it.selectionId })
+    }
 }

@@ -6,6 +6,11 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -41,6 +47,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ConfirmationNumber
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
@@ -57,6 +64,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -152,21 +160,30 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(lifecycleOwner, state.bridgeConfigured, state.colaTasksOpen, state.hasActiveColaJobs) {
-        if (!state.bridgeConfigured || !state.colaTasksOpen || !state.hasActiveColaJobs) return@LaunchedEffect
+    LaunchedEffect(lifecycleOwner, state.bridgeConfigured, state.hasActiveColaJobs) {
+        if (!state.bridgeConfigured || !state.hasActiveColaJobs) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             vm.pollColaJobsWhileActive()
         }
     }
 
-    // Final explicit confirmation dialog (single & bulk, with editable DIC freeleech token opt-in)
+    // Final explicit confirmation dialog (single & bulk, with editable DIC freeleech token opt-in & failure recovery)
     if (state.confirmingSelectedQueue && state.selectedQueue.isNotEmpty()) {
         SelectedDownloadConfirmDialog(
             items = state.selectedQueue,
+            totalBytes = state.selectedTotalBytes,
             dicFlTokens = state.dicFlTokens,
+            plannedCouponSpend = state.plannedDicCouponSpend,
+            isCouponOverBudget = state.isDicCouponOverBudget,
             onToggleCoupon = vm::toggleSelectedItemCoupon,
             onRemoveItem = vm::removeSelectedItem,
+            onRefreshExpired = vm::refreshExpiredSelection,
+            onClearFailed = vm::clearFailedSelections,
             onClearAll = vm::clearSelectedQueue,
+            onOpenBridgeSettings = {
+                vm.dismissConfirmSelectedQueue()
+                onOpenBridgeSettings()
+            },
             onConfirm = vm::confirmSubmitSelectedQueue,
             onDismiss = vm::dismissConfirmSelectedQueue,
         )
@@ -214,7 +231,7 @@ fun SearchScreen(
             }
             // Collapsible download tasks toggle (hidden by default)
             if (state.bridgeConfigured) {
-                val badgeCount = state.activeColaJobCount.takeIf { it > 0 } ?: state.readyColaJobCount
+                val badgeCount = state.activeColaJobCount
                 Surface(
                     onClick = { vm.toggleColaTasks() },
                     shape = RoundedCornerShape(18.dp),
@@ -398,8 +415,10 @@ fun SearchScreen(
             state.rankedSongs.isNotEmpty()
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 28.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             // Collapsible Search History Drawer (hidden by default)
             if (state.historyExpanded) {
@@ -422,7 +441,12 @@ fun SearchScreen(
             // Per-item batch summary only when failures occurred
             state.lastBatchSummary?.takeIf { it.failures.isNotEmpty() }?.let { summary ->
                 item(key = "batch-summary-card") {
-                    BatchSummaryCard(summary = summary, onDismiss = vm::clearBatchSummary)
+                    BatchSummaryCard(
+                        summary = summary,
+                        hasRemainingQueue = state.selectedQueue.isNotEmpty() && !state.selectedSubmitBusy,
+                        onReviewRemaining = vm::requestConfirmSelectedQueue,
+                        onDismiss = vm::clearBatchSummary,
+                    )
                 }
             }
 
@@ -430,7 +454,9 @@ fun SearchScreen(
             if (state.bridgeConfigured && state.colaTasksOpen) {
                 item(key = "download-tasks-panel") {
                     DownloadTasksSectionCard(
-                        jobs = state.colaJobs,
+                        jobs = state.visibleColaJobs,
+                        activeCount = state.activeColaJobCount,
+                        failedCount = state.failedColaJobCount,
                         loading = state.colaJobsLoading,
                         error = state.colaJobsError,
                         scanning = state.scanning,
@@ -438,6 +464,9 @@ fun SearchScreen(
                         onRefreshJobs = { vm.refreshColaJobs() },
                         onScanLibrary = vm::scanAndRefresh,
                         onPlayTrack = { track -> vm.playReadyTrack(track, onOpenNowPlaying) },
+                        onRetryJobSearch = vm::retryFailedJobSearch,
+                        onClearFailed = vm::clearFailedColaJobs,
+                        onDismissJob = vm::dismissColaJob,
                         onDismiss = { vm.toggleColaTasks(false) },
                     )
                 }
@@ -683,6 +712,26 @@ fun SearchScreen(
                 }
             }
         }
+
+        // Sticky bottom selection & submission progress bar (never overlaps list content)
+        val showBottomSelectionBar = state.submitProgress != null ||
+            (state.bridgeSelectedDownload && state.selectedQueue.isNotEmpty())
+        AnimatedVisibility(
+            visible = showBottomSelectionBar,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            DownloadSelectionBar(
+                selectedCount = state.selectedQueue.size,
+                totalBytes = state.selectedTotalBytes,
+                failedCount = state.failedSelectionCount,
+                plannedCouponSpend = state.plannedDicCouponSpend,
+                submitProgress = state.submitProgress,
+                busy = state.selectedSubmitBusy || state.torrentImportBusy,
+                onReviewConfirm = vm::requestConfirmSelectedQueue,
+                onClear = vm::clearSelectedQueue,
+            )
+        }
     }
 }
 
@@ -867,7 +916,7 @@ private fun ExtendedSourcesPanel(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                if (state.selectedSourceFilter == SourceFilter.DIC && state.dicFlTokens != null) {
+                if (state.selectedSourceFilter.isDic && state.dicFlTokens != null) {
                     SmallBadge(
                         text = "令牌 ${state.dicFlTokens}",
                         container = MaterialTheme.colorScheme.primaryContainer,
@@ -904,14 +953,14 @@ private fun ExtendedSourcesPanel(
                 return@Column
             }
 
-            // Width-adaptive 5-source filter chips: all 4 providers always discoverable, never clipped
+            // Width-adaptive dynamic source filter chips: `全部` first + all configured/discovered sites
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                SourceFilter.entries.forEach { filter ->
-                    val selected = state.selectedSourceFilter == filter
+                state.availableSourceFilters.forEach { filter ->
+                    val selected = state.selectedSourceFilter.siteId == filter.siteId
                     val count = state.resultCountFor(filter)
                     val siteErr = state.siteErrorFor(filter)
                     val siteStatus = state.siteStatusFor(filter)
@@ -935,7 +984,9 @@ private fun ExtendedSourcesPanel(
                         } else null,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .widthIn(max = 180.dp)
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -955,13 +1006,14 @@ private fun ExtendedSourcesPanel(
                                 else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
 
-            // Concise tab-specific scope caption for recent-50 sites
+            // Concise tab-specific scope caption ONLY for recent-50 sites (1PTBA & 52PT)
             if (state.selectedSourceFilter.isRecentListingOnly) {
                 Text(
                     "仅检索最近 50 条音乐发布",
@@ -999,8 +1051,8 @@ private fun ExtendedSourcesPanel(
                     val activeSiteError = state.siteErrorFor(activeFilter)
                     val activeSiteStatus = state.siteStatusFor(activeFilter)
 
-                    // Show concise error / neutral status for active filter
-                    if (activeFilter == SourceFilter.ALL && state.ptSiteErrors.isNotEmpty()) {
+                    // Show concise error / offline / neutral status for active filter
+                    if (activeFilter.isAll && state.ptSiteErrors.isNotEmpty()) {
                         Text(
                             "部分站点异常：" + state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" },
                             style = MaterialTheme.typography.labelSmall,
@@ -1022,10 +1074,23 @@ private fun ExtendedSourcesPanel(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    } else if (activeSiteStatus != null && !activeSiteStatus.ok && !activeSiteStatus.isPhoneOnly) {
+                        Text(
+                            activeSiteStatus.message.ifBlank { "${activeFilter.label} 当前离线或未就绪" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
 
-                    // Candidate list (top 3 for active tab)
+                    // Candidate list (top 3 for ALL, top 10 per individual PT site)
                     if (visible.isNotEmpty()) {
+                        if (!state.bridgeSelectedDownload) {
+                            Text(
+                                "当前服务为只读浏览模式，可在设置中检查或使用文件导入。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         val selectedIds = state.selectedSelectionIds
                         val selectedReleaseKeys = state.selectedReleaseKeys
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1037,9 +1102,12 @@ private fun ExtendedSourcesPanel(
                                     )
                                 ExtendedCandidateCard(
                                     candidate = candidate,
-                                    showSourceBadge = activeFilter == SourceFilter.ALL,
+                                    showSourceBadge = activeFilter.isAll,
                                     directDownloadEnabled = directEnabled,
+                                    isMetadataOnly = candidate.qualityBadge.trim() == "仅目录",
                                     isSelected = isSelected,
+                                    isDownloading = state.isCandidateActiveInTasks(candidate),
+                                    isFormatIncompatible = state.isCandidateFormatIncompatible(candidate),
                                     busy = state.selectedSubmitBusy,
                                     onToggleSelect = { onToggleSelect(candidate) },
                                     onDirectDownload = { onDirectDownload(candidate) },
@@ -1053,7 +1121,7 @@ private fun ExtendedSourcesPanel(
                             ) {
                                 TextButton(onClick = onToggleShowAll) {
                                     Text(
-                                        if (state.ptShowAllResults) "仅看前 ${SearchViewModel.TOP_PT_RESULTS_LIMIT} 项"
+                                        if (state.ptShowAllResults) "仅看前 ${state.activeSourceResultLimit} 项"
                                         else "展开其余 ${state.hiddenPtResultCount} 项",
                                         style = MaterialTheme.typography.labelMedium,
                                     )
@@ -1064,9 +1132,9 @@ private fun ExtendedSourcesPanel(
                         val emptyText = when {
                             activeFilter.isRecentListingOnly ->
                                 "${activeFilter.label} 最近 50 条音乐发布中未找到「${state.query}」"
-                            activeFilter == SourceFilter.ALL ->
+                            activeFilter.isAll ->
                                 "未找到「${state.query}」，可尝试「歌手 专辑名」"
-                            activeSiteStatus != null && !activeSiteStatus.enabled -> null
+                            activeSiteStatus != null && (!activeSiteStatus.enabled || (!activeSiteStatus.ok && !activeSiteStatus.isPhoneOnly)) -> null
                             else ->
                                 "${activeFilter.label} 暂无「${state.query}」的匹配结果"
                         }
@@ -1119,7 +1187,7 @@ private fun ExtendedSourcesPanel(
                                 }
                             }
                         }
-                    } else if (activeFilter == SourceFilter.MTEAM && state.showMteamBrowserHint) {
+                    } else if (activeFilter.isMteam && state.showMteamBrowserHint) {
                         OutlinedButton(
                             onClick = { onOpenOfficialSite(OFFICIAL_MTEAM_URL) },
                             shape = RoundedCornerShape(10.dp),
@@ -1142,7 +1210,10 @@ private fun ExtendedCandidateCard(
     candidate: PtTorrentCandidate,
     showSourceBadge: Boolean,
     directDownloadEnabled: Boolean,
+    isMetadataOnly: Boolean,
     isSelected: Boolean,
+    isDownloading: Boolean,
+    isFormatIncompatible: Boolean,
     busy: Boolean,
     onToggleSelect: () -> Unit,
     onDirectDownload: () -> Unit,
@@ -1158,7 +1229,7 @@ private fun ExtendedCandidateCard(
         border = BorderStroke(
             width = if (isSelected) 1.1.dp else 0.5.dp,
             color = if (isSelected) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
             } else {
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             },
@@ -1170,7 +1241,7 @@ private fun ExtendedCandidateCard(
                 else Modifier
             ),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Row(
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1236,6 +1307,26 @@ private fun ExtendedCandidateCard(
                             content = MaterialTheme.colorScheme.primary,
                         )
                     }
+                    if (isFormatIncompatible) {
+                        SmallBadge(
+                            text = "格式提示",
+                            container = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                            content = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                    if (isDownloading) {
+                        SmallBadge(
+                            text = "下载中",
+                            container = MaterialTheme.colorScheme.primaryContainer,
+                            content = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    } else if (!directDownloadEnabled && !isMetadataOnly) {
+                        SmallBadge(
+                            text = "暂不可直下",
+                            container = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            content = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
 
                 if (directDownloadEnabled) {
@@ -1247,7 +1338,7 @@ private fun ExtendedCandidateCard(
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("下载", style = MaterialTheme.typography.labelMedium)
+                        Text(if (isDownloading) "再下" else "下载", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -1255,29 +1346,177 @@ private fun ExtendedCandidateCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadSelectionBar(
+    selectedCount: Int,
+    totalBytes: Long,
+    failedCount: Int,
+    plannedCouponSpend: Int,
+    submitProgress: BatchSubmitProgress?,
+    busy: Boolean,
+    onReviewConfirm: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Surface(
+        tonalElevation = 6.dp,
+        shadowElevation = 6.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        if (submitProgress != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                    Text(
+                        "正在提交 ${submitProgress.currentIndex}/${submitProgress.totalCount}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        submitProgress.currentTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                val fraction = (submitProgress.currentIndex.toFloat() / submitProgress.totalCount.coerceAtLeast(1)).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(enabled = !busy, onClick = onReviewConfirm),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "已选 $selectedCount 项",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (totalBytes > 0L) {
+                            Text(
+                                "· ${formatBytes(totalBytes)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (failedCount > 0) {
+                            SmallBadge(
+                                text = "$failedCount 项待处理",
+                                container = MaterialTheme.colorScheme.errorContainer,
+                                content = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                        if (plannedCouponSpend > 0) {
+                            SmallBadge(
+                                text = "DIC 令牌 ×$plannedCouponSpend",
+                                container = MaterialTheme.colorScheme.primaryContainer,
+                                content = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        if (failedCount == 0 && plannedCouponSpend == 0) {
+                            Text(
+                                "点右侧核对后开始下载",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = onClear,
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("清空", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = onReviewConfirm,
+                    enabled = !busy && selectedCount > 0,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (failedCount > 0) "处理并下载" else "确认下载", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SelectedDownloadConfirmDialog(
     items: List<SelectedPtItem>,
+    totalBytes: Long,
     dicFlTokens: Int?,
+    plannedCouponSpend: Int,
+    isCouponOverBudget: Boolean,
     onToggleCoupon: (String) -> Unit,
     onRemoveItem: (String) -> Unit,
+    onRefreshExpired: (SelectedPtItem) -> Unit,
+    onClearFailed: () -> Unit,
     onClearAll: () -> Unit,
+    onOpenBridgeSettings: () -> Unit,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val hasDicItem = items.any { it.isDic }
+    val failedCount = items.count { it.hasFailed }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("确认下载", modifier = Modifier.weight(1f))
-                if (items.size > 1) {
+                if (failedCount > 0 && failedCount < items.size) {
                     TextButton(
-                        onClick = onClearAll,
+                        onClick = onClearFailed,
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                     ) {
-                        Text("清空", style = MaterialTheme.typography.labelMedium)
+                        Text("清除失败", style = MaterialTheme.typography.labelMedium)
                     }
+                }
+                TextButton(
+                    onClick = onClearAll,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                ) {
+                    Text("清空", style = MaterialTheme.typography.labelMedium)
                 }
             }
         },
@@ -1285,38 +1524,62 @@ private fun SelectedDownloadConfirmDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 360.dp)
+                    .heightIn(max = 400.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    "已选 ${items.size} 项已授权音源，确认后提交到服务器曲库。",
+                    buildString {
+                        append("已选 ${items.size} 项已授权音源")
+                        if (totalBytes > 0L) append("（共 ${formatBytes(totalBytes)}）")
+                        append("，确认后提交到服务器曲库。")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
                 if (hasDicItem && dicFlTokens != null) {
+                    val containerColor = if (isCouponOverBudget) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f)
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                    }
+                    val contentColor = if (isCouponOverBudget) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        color = containerColor,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Icon(
-                                Icons.Default.ConfirmationNumber,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                "DIC 免费令牌余额：$dicFlTokens 张",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    if (isCouponOverBudget) Icons.Default.WarningAmber else Icons.Default.ConfirmationNumber,
+                                    contentDescription = null,
+                                    tint = if (isCouponOverBudget) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "DIC 免费令牌：预计使用 $plannedCouponSpend 张 / 余额 $dicFlTokens 张",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = contentColor,
+                                )
+                            }
+                            if (isCouponOverBudget) {
+                                Text(
+                                    "预计消耗超出余额，请先取消勾选部分令牌以免提交失败。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = contentColor,
+                                )
+                            }
                         }
                     }
                 }
@@ -1325,9 +1588,9 @@ private fun SelectedDownloadConfirmDialog(
                     if (idx > 0) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(verticalAlignment = Alignment.Top) {
-                            Column(Modifier.weight(1f)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     item.title,
                                     style = MaterialTheme.typography.bodySmall,
@@ -1349,16 +1612,92 @@ private fun SelectedDownloadConfirmDialog(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (items.size > 1) {
-                                IconButton(
-                                    onClick = { onRemoveItem(item.selectionId) },
-                                    modifier = Modifier.size(26.dp),
+                            IconButton(
+                                onClick = { onRemoveItem(item.selectionId) },
+                                modifier = Modifier.size(26.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "移除",
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+
+                        if (item.formatIncompatible) {
+                            Text(
+                                "提示：该格式（如 DSD/ISO/APE）在手机端可能无法直接无损播放。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        // Per-item inline failure diagnostic & contextual recovery action
+                        item.lastError?.let { errMsg ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Default.Close,
-                                        contentDescription = "移除",
-                                        modifier = Modifier.size(15.dp),
+                                    Text(
+                                        "上次提交失败：$errMsg",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
                                     )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        when (item.failureKind) {
+                                            DownloadFailureKind.EXPIRED_SELECTION -> {
+                                                OutlinedButton(
+                                                    onClick = { onRefreshExpired(item) },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                ) {
+                                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(13.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("重新搜索刷新", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            DownloadFailureKind.COUPON_UNAVAILABLE -> {
+                                                if (item.canToggleCoupon && item.useCoupon) {
+                                                    OutlinedButton(
+                                                        onClick = { onToggleCoupon(item.selectionId) },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    ) {
+                                                        Text("改用普通下载", style = MaterialTheme.typography.labelSmall)
+                                                    }
+                                                }
+                                            }
+                                            DownloadFailureKind.AUTH_OR_CONFIG -> {
+                                                OutlinedButton(
+                                                    onClick = onOpenBridgeSettings,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                ) {
+                                                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(13.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("检查服务设置", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            DownloadFailureKind.DUPLICATE_OR_CONFLICT -> {
+                                                OutlinedButton(
+                                                    onClick = { onRemoveItem(item.selectionId) },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                ) {
+                                                    Text("移除此项", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            else -> Unit
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1418,7 +1757,9 @@ private fun SelectedDownloadConfirmDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onConfirm) { Text("确认下载") }
+            Button(onClick = onConfirm) {
+                Text(if (failedCount > 0) "重新提交 (${items.size})" else "确认下载")
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
@@ -1506,16 +1847,19 @@ private fun CompactBanner(
 @Composable
 private fun BatchSummaryCard(
     summary: BatchSubmitSummary,
+    hasRemainingQueue: Boolean,
+    onReviewRemaining: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.42f),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     Icons.Default.ErrorOutline,
@@ -1543,6 +1887,17 @@ private fun BatchSummaryCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (hasRemainingQueue) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    FilledTonalButton(
+                        onClick = onReviewRemaining,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text("查看并处理失败项", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
         }
     }
 }
@@ -1550,6 +1905,8 @@ private fun BatchSummaryCard(
 @Composable
 private fun DownloadTasksSectionCard(
     jobs: List<ColaJob>,
+    activeCount: Int,
+    failedCount: Int,
     loading: Boolean,
     error: String?,
     scanning: Boolean,
@@ -1557,6 +1914,9 @@ private fun DownloadTasksSectionCard(
     onRefreshJobs: () -> Unit,
     onScanLibrary: () -> Unit,
     onPlayTrack: (ColaTrackRef) -> Unit,
+    onRetryJobSearch: (ColaJob) -> Unit,
+    onClearFailed: () -> Unit,
+    onDismissJob: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     Surface(
@@ -1568,20 +1928,46 @@ private fun DownloadTasksSectionCard(
             .padding(horizontal = 16.dp, vertical = 6.dp),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(
                     Icons.AutoMirrored.Filled.QueueMusic,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp),
                 )
-                Spacer(Modifier.width(6.dp))
                 Text(
                     "下载任务",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
                 )
+                if (activeCount > 0) {
+                    SmallBadge(
+                        text = "进行中 $activeCount",
+                        container = MaterialTheme.colorScheme.primaryContainer,
+                        content = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                if (failedCount > 0) {
+                    SmallBadge(
+                        text = "失败 $failedCount",
+                        container = MaterialTheme.colorScheme.errorContainer,
+                        content = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                if (failedCount > 0) {
+                    IconButton(
+                        onClick = onClearFailed,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteSweep,
+                            contentDescription = "清空失败任务",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onRefreshJobs,
                     enabled = !loading,
@@ -1599,10 +1985,18 @@ private fun DownloadTasksSectionCard(
             }
 
             if (error != null) {
-                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onRefreshJobs) { Text("重试") }
+                }
             } else if (jobs.isEmpty() && !loading) {
                 Text(
-                    "暂无下载任务。",
+                    "当前没有进行中的下载任务，已完成任务会自动清理。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1617,6 +2011,8 @@ private fun DownloadTasksSectionCard(
                         playingTrackId = playingTrackId,
                         onScanLibrary = onScanLibrary,
                         onPlayTrack = onPlayTrack,
+                        onRetryJobSearch = { onRetryJobSearch(job) },
+                        onDismissJob = { onDismissJob(job.id) },
                     )
                 }
             }
@@ -1631,77 +2027,103 @@ private fun DownloadJobItem(
     playingTrackId: String?,
     onScanLibrary: () -> Unit,
     onPlayTrack: (ColaTrackRef) -> Unit,
+    onRetryJobSearch: () -> Unit,
+    onDismissJob: () -> Unit,
 ) {
-    val (statusLabel, badgeContainer, badgeContent) = when (job.state) {
+    val normState = job.state.trim().lowercase()
+    val (statusLabel, badgeContainer, badgeContent) = when (normState) {
         "queued" -> Triple("排队中", MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
         "downloading" -> Triple("下载中", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
         "indexing" -> Triple("正在加入曲库", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
-        "ready" -> Triple("可播放", MaterialTheme.colorScheme.primary.copy(alpha = 0.16f), MaterialTheme.colorScheme.primary)
-        "error" -> Triple("下载失败", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+        "ready", "completed", "done", "finished", "seeding", "imported", "success", "succeeded" ->
+            Triple("可播放", MaterialTheme.colorScheme.primary.copy(alpha = 0.16f), MaterialTheme.colorScheme.primary)
+        "error", "failed" -> Triple("下载失败", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
         else -> Triple(job.state, MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                job.name.ifBlank { "下载任务 ${job.id}" },
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            SmallBadge(text = statusLabel, container = badgeContainer, content = badgeContent)
-        }
-
-        if (job.isActive) {
-            val clamped = job.progress.coerceIn(0f, 1f)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (job.isError) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        border = BorderStroke(
+            0.5.dp,
+            if (job.isError) MaterialTheme.colorScheme.error.copy(alpha = 0.3f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                LinearProgressIndicator(
-                    progress = { clamped },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(5.dp),
-                )
                 Text(
-                    "${(clamped * 100).toInt()}%",
+                    job.name.ifBlank { "下载任务 ${job.id}" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                SmallBadge(text = statusLabel, container = badgeContainer, content = badgeContent)
+                IconButton(
+                    onClick = onDismissJob,
+                    modifier = Modifier.size(24.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "隐藏任务",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+
+            if (job.isActive) {
+                val clamped = job.progress.coerceIn(0f, 1f)
+                val indeterminate = normState == "queued" || (normState == "indexing" && clamped <= 0.01f)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (indeterminate) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { clamped },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                        )
+                        Text(
+                            "${(clamped * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            job.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                Text(
+                    detail,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (job.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        }
 
-        job.detail?.takeIf { it.isNotBlank() }?.let { detail ->
-            Text(
-                detail,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (job.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        if (job.state == "indexing") {
-            FilledTonalButton(
-                onClick = onScanLibrary,
-                enabled = !scanning,
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(5.dp))
-                Text(if (scanning) "扫库中…" else "刷新曲库", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-
-        if (job.isReady) {
-            if (job.tracks.isEmpty()) {
-                OutlinedButton(
+            if (normState == "indexing") {
+                FilledTonalButton(
                     onClick = onScanLibrary,
                     enabled = !scanning,
                     shape = RoundedCornerShape(10.dp),
@@ -1709,35 +2131,71 @@ private fun DownloadJobItem(
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("刷新曲库", style = MaterialTheme.typography.labelMedium)
+                    Text(if (scanning) "扫库中…" else "刷新曲库", style = MaterialTheme.typography.labelMedium)
                 }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    job.tracks.forEach { track ->
-                        val isLoadingThis = playingTrackId == track.id
-                        Surface(
+            }
+
+            if (job.isError) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (job.name.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = onRetryJobSearch,
                             shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = playingTrackId == null) { onPlayTrack(track) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("重搜其他音源", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    TextButton(
+                        onClick = onDismissJob,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text("移除", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            if (job.isReady) {
+                if (job.tracks.isEmpty()) {
+                    OutlinedButton(
+                        onClick = onScanLibrary,
+                        enabled = !scanning,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("刷新曲库", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        job.tracks.forEach { track ->
+                            val isLoadingThis = playingTrackId == track.id
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = playingTrackId == null) { onPlayTrack(track) },
                             ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        track.title.ifBlank { track.id },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    track.artist?.takeIf { it.isNotBlank() }?.let { artist ->
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
                                         Text(
-                                            artist,
-                                            style = MaterialTheme.typography.labelSmall,
+                                            track.title.ifBlank { track.id },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        track.artist?.takeIf { it.isNotBlank() }?.let { artist ->
+                                            Text(
+                                                artist,
+                                                style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -1765,6 +2223,7 @@ private fun DownloadJobItem(
             }
         }
     }
+}
 }
 
 @Composable

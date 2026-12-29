@@ -58,39 +58,26 @@ class UpdateChecker @Inject constructor(
         val tag = root.optString("tag_name").orEmpty()
         val notes = root.optString("body").orEmpty()
         val htmlUrl = root.optString("html_url").orEmpty()
-        // Prefer the *release* APK. Debug builds carry an applicationIdSuffix
-        // of ".debug", so installing the debug APK on top of an installed
-        // release build creates a SECOND, side-by-side app instead of
-        // updating — which is exactly what bit a v0.4.5 user. Pick the
-        // release-named asset when it exists; only fall back to any .apk if
-        // no release-named one is present.
+        // Match APK asset to the installed build flavor so debug-track installs
+        // (com.colamusic.debug, separate from 0.4.8's com.colamusic) update in-place
+        // on either `*debug*.apk` or plain `Cola-Music-X.Y.Z.apk` (non-release),
+        // while release builds continue to require a non-debug APK.
         val assets = root.optJSONArray("assets")
-        var apkUrl: String? = null
-        var apkName: String? = null
-        var fallbackUrl: String? = null
-        var fallbackName: String? = null
-        if (assets != null) {
-            for (i in 0 until assets.length()) {
-                val a = assets.getJSONObject(i)
-                val n = a.optString("name")
-                if (!n.endsWith(".apk", ignoreCase = true)) continue
-                val isDebug = n.contains("debug", ignoreCase = true)
-                val isRelease = n.contains("release", ignoreCase = true)
-                if (isRelease && !isDebug) {
-                    apkUrl = a.optString("browser_download_url")
-                    apkName = n
-                    break
+        val apkAssets = buildList {
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    val n = a.optString("name")
+                    val u = a.optString("browser_download_url")
+                    if (n.endsWith(".apk", ignoreCase = true) && u.isNotBlank()) {
+                        add(ApkAsset(name = n, downloadUrl = u))
+                    }
                 }
-                if (!isDebug && fallbackUrl == null) {
-                    fallbackUrl = a.optString("browser_download_url")
-                    fallbackName = n
-                }
-            }
-            if (apkUrl == null) {
-                apkUrl = fallbackUrl
-                apkName = fallbackName
             }
         }
+        val selected = selectApkAsset(apkAssets, isDebugBuild = BuildConfig.DEBUG)
+        val apkUrl = selected?.downloadUrl
+        val apkName = selected?.name
 
         val latest = tag.removePrefix("v").trim()
         val current = BuildConfig.VERSION_NAME
@@ -188,25 +175,41 @@ class UpdateChecker @Inject constructor(
         runCatching { context.startActivity(install) }
     }
 
-    private fun isNewer(remote: String, current: String): Boolean {
-        val r = parseVersion(remote)
-        val c = parseVersion(current)
-        for (i in 0 until maxOf(r.size, c.size)) {
-            val rv = r.getOrElse(i) { 0 }
-            val cv = c.getOrElse(i) { 0 }
-            if (rv != cv) return rv > cv
-        }
-        return false
-    }
-
-    private fun parseVersion(v: String): List<Int> =
-        v.split('.', '-').mapNotNull { it.toIntOrNull() }
+    internal data class ApkAsset(val name: String, val downloadUrl: String)
 
     companion object {
         private const val REPO = "redblack168/cola-music"
         private const val PREFS_NAME = "cola_updater"
         private const val KEY_PENDING_DOWNLOAD_ID = "pending_download_id"
         private const val INSTALL_NOTIF_ID = 2001
+
+        internal fun selectApkAsset(assets: List<ApkAsset>, isDebugBuild: Boolean): ApkAsset? {
+            val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.isNotBlank() }
+            if (apks.isEmpty()) return null
+            if (isDebugBuild) {
+                // On the com.colamusic.debug track (0.4.14+), prefer a debug-labeled APK if present,
+                // otherwise accept a neutral APK (e.g. Cola-Music-0.4.15.apk) that is not labeled release.
+                return apks.firstOrNull { it.name.contains("debug", ignoreCase = true) }
+                    ?: apks.firstOrNull { !it.name.contains("release", ignoreCase = true) }
+            }
+            return apks.firstOrNull {
+                it.name.contains("release", ignoreCase = true) && !it.name.contains("debug", ignoreCase = true)
+            } ?: apks.firstOrNull { !it.name.contains("debug", ignoreCase = true) }
+        }
+
+        internal fun isNewer(remote: String, current: String): Boolean {
+            val r = parseVersion(remote)
+            val c = parseVersion(current)
+            for (i in 0 until maxOf(r.size, c.size)) {
+                val rv = r.getOrElse(i) { 0 }
+                val cv = c.getOrElse(i) { 0 }
+                if (rv != cv) return rv > cv
+            }
+            return false
+        }
+
+        private fun parseVersion(v: String): List<Int> =
+            v.split('.', '-').mapNotNull { it.toIntOrNull() }
     }
 }
 
