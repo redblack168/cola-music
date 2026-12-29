@@ -67,33 +67,108 @@ class ProviderConfig(TestCase):
             self.assertEqual(store.search("52pt","fourth",RSS),[])
             self.assertEqual(requests.call_count,4)
 
-    def test_live_file_addition_rotation_and_removal(self):
+    def test_catalog_domains_reload_and_ignore_old_text(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "catalog.json"
-            path.write_text(json.dumps({"lunacd.cc":KEY, "pthive.site":RSS, "mteam":"existing"}))
-            owner = Path(folder) / (PROVIDER + ".txt")
-            with patch.object(catalog, "Path", return_value=path), patch("dic_client.scope",return_value=""):
-                base = catalog.sites()
-                self.assertEqual(base, {"lunacd":KEY,"pthive":RSS,"mteam":"existing"})
-                owner.write_text("\ufeff" + KEY + "\r\n")
-                self.assertEqual(catalog.sites(), {**base, PROVIDER:KEY})
-                owner.write_text(RSS)
-                self.assertEqual(catalog.sites()[PROVIDER],RSS)
-                owner.unlink()
+            original={"lunacd.cc":KEY, "pthive.site":RSS, "mteam":"existing"}
+            path.write_text(json.dumps(original))
+            (path.parent / (PROVIDER+".txt")).write_text(RSS)
+            with patch.object(catalog,"Path",return_value=path),patch("dic_client.scope",return_value=""):
+                base=catalog.sites()
+                self.assertEqual(base,{"lunacd":KEY,"pthive":RSS,"mteam":"existing"})
+                for key in (KEY,RSS):
+                    path.write_text(json.dumps({**original,PROVIDER:key,"UHDDolby.com":RSS,
+                                                "v6.nexushd.org":RSS}),encoding="utf-8-sig")
+                    cfg=catalog.sites()
+                    self.assertEqual(cfg,{**base,PROVIDER:key,"uhd":RSS,"nhd":RSS})
+                    self.assertEqual(catalog.labels(cfg)["nhd"],"NHD")
+                    self.assertEqual(catalog.labels(cfg)["uhd"],"UHD")
+                path.write_text(json.dumps(original))
                 self.assertEqual(catalog.sites(),base)
+                self.assertNotIn("uhd",catalog.labels(base))
 
-    def test_exclude_invalid_and_nonregular_files(self):
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            for name in ("localhost", "127.0.0.1", "x.internal", "a.lan", "a@b.com", "a.net:80",
-                         "site.lan.", "my docs.cc", "a..org", "a" * 49 + ".cc"):
-                (root / (name + ".txt")).write_text(RSS)
-            (root/"other.net.txt").write_text(KEY+"\n"+RSS)
-            (root/"one.net.txt").symlink_to(root/"localhost.txt")
-            (root/"none.net.txt").write_bytes(b"\xff"*300)
-            config = {}
-            nexus.configure(config, {}, root)
-            self.assertEqual(config,{})
+    def test_invalid_domains_and_short_distinct_labels(self):
+        config={}
+        bad=["localhost","127.0.0.1","x.internal","a.lan","a@b.com","a.net:80",
+             "site.lan.","my docs.cc","a..org","a"*49+".cc"]
+        nexus.configure(config,{**{name:RSS for name in bad},"other.net":KEY+chr(10)+RSS})
+        self.assertEqual(config,{})
+        nexus.configure(config,{site:RSS for site in ("www.longsite.org","longsite.cc","dic.net","uhddolby.com")})
+        display=catalog.labels(config)
+        self.assertTrue(all(len(v)<=6 and "." not in v for v in display.values()))
+        self.assertEqual(len(display),len(set(display.values())))
+        self.assertEqual(display["dic"],"DIC")
+
+    def test_nhd_uses_v6_and_audio_category(self):
+        import socket
+        site="nhd"
+        ref=feeds.Enclosure("23","https://v6.nexushd.org/download.php?downhash=fixture")
+        content=xml("52pt",ref.url,"Test FLAC",category="108").replace(b"52pt.site",b"v6.nexushd.org")
+        with patch("feeds.build_opener") as upstream:
+            upstream.return_value.open.return_value=io.BytesIO(content)
+            self.assertEqual(len(feeds.fetch(site,RSS)),1)
+            self.assertIsInstance(upstream.call_args.args[-1],nexus._V6Origin)
+            req=upstream.return_value.open.call_args.args[0]
+            self.assertEqual(urlsplit(req.full_url).hostname,"v6.nexushd.org")
+            self.assertEqual(parse_qs(urlsplit(req.full_url).query)["cat108"],["1"])
+        with self.assertRaises(ValueError):
+            feeds.parse_feed(site,content.replace(b"cat=108",b"cat=101"),RSS)
+        with patch("options.build_opener") as op:
+            op.return_value.open.return_value=io.BytesIO(sample())
+            options.approved_metainfo(site,ref,RSS)
+            self.assertIsInstance(op.call_args.args[-1],nexus._V6Origin)
+        for alt in ("www.nexushd.org","nexushd.org","v6.nexushd.org.other.net"):
+            self.assertFalse(feeds.valid_link(site,feeds.Enclosure("23",ref.url.replace("v6.nexushd.org",alt))))
+        with patch("socket.getaddrinfo",return_value=[]) as resolve,patch("socket.socket") as sock:
+            with self.assertRaises(OSError):
+                nexus._connect6((nexus.NHD_HOST,443),1)
+            resolve.assert_called_once_with(nexus.NHD_HOST,443,socket.AF_INET6,socket.SOCK_STREAM)
+            sock.assert_not_called()
+
+    def test_uhd_key_url_and_metadata_isolation(self):
+        link="https://www.uhddolby.com/torrentrss.php?passkey="+RSS+"&linktype=dl"
+        self.assertEqual(nexus.uhd_key(link),RSS)
+        for bad in (link.replace("www.","www.invalid."),link.replace("https:","http:"),
+                    link+"&passkey=other",link.replace("torrentrss","other")):
+            with self.assertRaises(catalog.SiteLoginRequired):
+                nexus.uhd_key(bad)
+        row=dict(id=123,name="Test FLAC",seeders=5,downhash="synthetic-opaque-123",size=222)
+        data={"status":0,"data":{"data":[row,{**row,"name":"Film 1080p FLAC"}]}}
+        with patch("nexus.build_opener") as api:
+            api.return_value.open.return_value=io.BytesIO(json.dumps(data).encode())
+            matches=catalog.lookup("uhd","Test",link)
+            req=api.return_value.open.call_args.args[0]
+            self.assertEqual(req.get_header("X-api-key"),RSS)
+            self.assertNotIn(RSS,req.full_url)
+            self.assertEqual(len(matches),1)
+        picks=options.Picks()
+        payload=picks.present(dict(query="Test",results=matches),{"uhd":link},True)
+        for field in (RSS,row["downhash"],"download.php","torrentrss"):
+            self.assertNotIn(field,json.dumps(payload))
+        self.assertEqual(payload["results"][0]["site_name"],"UHD")
+        choice=picks.take(payload["results"][0]["selection_id"],{"uhd":link})
+        with patch("options.build_opener") as api:
+            api.return_value.open.return_value=io.BytesIO(sample())
+            options.approved_metainfo(*choice,link)
+            req=api.return_value.open.call_args.args[0]
+            self.assertEqual(req.get_header("X-api-key"),RSS)
+            self.assertEqual(urlsplit(req.full_url).hostname,"www.uhddolby.com")
+
+    def test_expired_uhd_does_not_hide_tab_or_reject_changed_key(self):
+        clock=[100]
+        engine=catalog.CatalogSearch(catalog.lookup,now=lambda:clock[0])
+        self.addCleanup(engine.pool.shutdown)
+        with patch("nexus.build_opener") as op:
+            op.return_value.open.side_effect=[io.BytesIO(b'{"status":30001}'),
+                                                io.BytesIO(b'{"status":0,"data":[]}')]
+            for key in (RSS,RSS,"a"*32):
+                answer=engine.search("test",["uhd"],{"uhd":key})
+                clock[0]+=5
+                if key==RSS:
+                    self.assertIn("已过期",answer["site_errors"]["UHD"])
+                else:
+                    self.assertEqual(answer["site_errors"],{})
+            self.assertEqual(op.return_value.open.call_count,2)
 
     def test_untrusted_address_does_not_receive_requests(self):
         conn = nexus._PublicConnection(PROVIDER)

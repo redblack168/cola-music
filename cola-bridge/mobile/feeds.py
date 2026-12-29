@@ -18,7 +18,7 @@ MAX_FEED = 6 * 1024 * 1024
 
 
 def uses_enclosure(site):
-    return site in HOSTS or site == "lunacd" or nexus.custom(site)
+    return site in HOSTS or site in ("lunacd","uhd","nhd") or nexus.custom(site)
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,8 @@ def valid_link(site, target):
             or u.path != "/download.php" or u.fragment):
         return False
     params = parse_qs(u.query,keep_blank_values=True)
+    if site=="uhd" and set(params)!={"id","downhash"}:
+        return False
     if site == "lunacd" and "downhash" in params:
         return bool(re.fullmatch(r"downhash=[A-Za-z0-9.%_=+/-]{10,2048}", u.query))
     if "id" in params and params["id"] != [target.release]:
@@ -97,6 +99,8 @@ def fetch(site,key):
         raise SiteLoginRequired()
     # These servers ignore keyword searches. Fetch only music, not the user's query.
     categories = {"cat408":1} if site in ("1ptba","52pt","lunacd") else {}
+    if site=="nhd":
+        categories={"cat108":1}
     params = urlencode(dict(rows=50,paid=0,sticky=0,ismalldescr=1,
                             linktype="dl",passkey=key,**categories))
     host = HOSTS.get(site) or nexus.host(site)

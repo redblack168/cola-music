@@ -2,17 +2,19 @@
 
 This is the Python 3.12 service for the Android 0.4.12 through 0.4.18 test clients. It runs independently of the older bridge in the parent directory. The catalog and queue use the Python standard library. The optional DIC browser is a separate, isolated process.
 
-The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns up to ten ranked matches overall in `results` and up to ten for each provider in `site_results`. Built-in IDs are `mteam`, `dic`, `1ptba`, `52pt`, `lunacd` and `pthive`. Android 0.4.17 discovers additional source filters from the server. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. Android 0.4.18 starts with no downloads selected and retains the listener's explicit choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
+The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns up to ten ranked matches overall in `results` and up to ten for each provider in `site_results`. Built-in IDs are `mteam`, `dic`, `1ptba`, `52pt`, `lunacd`, `pthive`, `uhd` and `nhd`. Android 0.4.17 discovers additional source filters from the server. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. Android 0.4.18 starts with no downloads selected and retains the listener's explicit choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
 
 Slow RSS requests continue in the background after 1.2 seconds. Repeated searches share the same pending request. A failed feed cools down separately so a timeout on one site does not stall the others. The status field `recent_only` distinguishes cached listings from title search.
 
 ### Adding a compatible NexusPHP site
 
-1. In the owner-only NAS directory mounted at `/config`, create `<exact-hostname>.txt`. For example, a site whose HTTPS member page is on `music.example.org` uses `music.example.org.txt`. Include `www` if the site uses it. The hostname determines which server receives this credential. Verify the spelling before saving.
-2. Save only the site's API token or 32-character hexadecimal RSS passkey on one line in UTF-8. Keep each file private. Do not include a URL, password, cookies or a header prefix. An API token queries the standard NexusPHP v1 listing endpoint by title. RSS searches a local snapshot of up to 50 recent listings, refreshed hourly. Results are restricted to recognized music categories or audio tags and first-party HTTPS selection links.
-3. Run a fresh extended search. No restart or APK change is needed. Removing the file disables that custom site on the next request. For built-in sites a valid file overrides the matching JSON credential. Removing the file restores any JSON value.
+1. Open the existing private `/config/catalog.json` on the NAS. Keep a single JSON object. Add a field whose name is the exact HTTPS hostname and whose value is the site's own API token or RSS passkey. The bridge uses this hostname to send the credential. Verify its spelling before saving. Do not include a password or cookies.
+2. Save and run a fresh extended search. Changes take effect on the next request. Removing that field removes the custom site. Only JSON is read. Old text files are ignored.
+3. Up to eight extra compatible NexusPHP hosts are supported. Each hostname can have up to 48 characters. The short label uses the first six characters after `www.`, with numeric suffixes for collisions. The full hostname remains the stable internal ID. A site with a different API, login or category scheme can require a dedicated adapter.
 
-The server accepts up to eight extra hostnames of up to 48 characters each. It ignores malformed files and symbolic links. Sites with different APIs, interactive sign-in requirements, special categories or external download hosts can require a dedicated adapter. Verify site permissions and use only authorized material. The phone can select results and cannot set arbitrary server destinations.
+UHD Dolby accepts the `uhddolby.com` field. Use a current RSS key or its complete site-generated HTTPS subscription URL. The bridge extracts the key locally, queries the site's own search endpoint on `www.uhddolby.com`, and reports expired credentials on the UHD tab. An updated key bypasses the five-minute cooldown for rejected credentials. [Integration reference](https://github.com/sunerpy/pt-tools/blob/main/site/v2/hddolby_driver.go).
+
+For NexusHD, set `v6.nexushd.org` to the RSS passkey. NHD searches the most recent 50 HQ Audio entries in category 108. Both the feed and selected file requests use IPv6 connections to that exact hostname, without redirects or IPv4 fallback. qBittorrent controls subsequent peer connections separately.
 
 ## Scope
 
@@ -40,8 +42,7 @@ Run the catalog with this directory on the module path and `python -B -c 'import
 | --- | --- |
 | `/config/service.json` | Private settings with `bind`, `lan`, `enable`, `qbit_port`, `incoming`, `destination`, `alias` and optional `limit_bytes`. Paths use qBittorrent's namespace. |
 | `/config/digest` | SHA-256 hex digest of a high-entropy pairing key. |
-| `/config/catalog.json` | M-Team API key and 1PTBA / 52PT RSS passkeys. LunaCD and PTHive support the keys `lunacd.cc` and `pthive.site` or their built-in IDs. Old DIC passkey entries are ignored. |
-| `/config/<hostname>.txt` | Optional NexusPHP token or RSS passkey. Read on each request. |
+| `/config/catalog.json` | M-Team API key and 1PTBA / 52PT RSS passkeys. LunaCD and PTHive support the keys `lunacd.cc` and `pthive.site` or their built-in IDs. Also accepts a host field per compatible NexusPHP site. Old DIC passkey entries are ignored. |
 | `/dic` | Optional private directory shared read-only from the browser's `/ipc`. Contains the socket, session generation marker and optional numeric freeleech balance. |
 | `/config/qbit.json` | Loopback WebUI credentials. Use owner-only permissions. |
 | `/state` | Persistent private job ledger. |

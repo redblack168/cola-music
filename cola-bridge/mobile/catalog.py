@@ -13,14 +13,27 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
 
-names = {"mteam": "M-Team", "dic": "DIC Music", "1ptba": "1PTBA", "52pt": "52PT",
-         "lunacd": "LunaCD", "pthive": "PTHive"}
+names = {"mteam": "M-Team", "dic": "DIC", "1ptba": "1PTBA", "52pt": "52PT",
+         "lunacd": "LunaCD", "pthive": "PTHive", "uhd": "UHD", "nhd": "NHD"}
 SERVER_SITES = tuple(names)
 USER_AGENT = "ColaMusic/0.4.18 (fnOS; private library catalog)"
 
 
 def labels(active):
-    return {**names, **{site:site for site in active if nexus.custom(site)}}
+    display = {k:v for k,v in names.items() if k not in ("uhd","nhd") or k in active}
+    used = {value.casefold() for value in display.values()} | set(names)
+    for site in sorted(active):
+        if not nexus.custom(site):
+            continue
+        base = nexus.short_name(site)
+        label = base
+        number = 1
+        while label.casefold() in used:
+            number += 1
+            label = base[:6-len(str(number))] + str(number)
+        display[site] = label
+        used.add(label.casefold())
+    return display
 
 
 class SiteLoginRequired(Exception):
@@ -39,6 +52,8 @@ def lookup(site, term, key):
     from feeds import uses_enclosure,cache
     from options import candidates
     try:
+        if site=="uhd":
+            return candidates(site,nexus.uhd_rows(term,key))
         if uses_enclosure(site):
             if nexus.API_KEY.fullmatch(key):
                 return candidates(site, nexus.api_rows(site,term,key))
@@ -79,6 +94,7 @@ class CatalogSearch:
         self.pool = ThreadPoolExecutor(max_workers=len(names)+nexus.MAX_EXTRA, thread_name_prefix="catalog")
         self.cache = OrderedDict()
         self.health = {}
+        self.rejected_uhd = None
         self.next_allowed = 0.0
         self.inflight = None
         self.unfinished = ()
@@ -118,14 +134,23 @@ class CatalogSearch:
                 raise Busy() from exc
 
         try:
-            futures = {s: self.pool.submit(self.fetch, s, term, active[s]) for s in sites}
+            futures = {}
+            for site,digest in scope:
+                if (site=="uhd" and self.rejected_uhd and self.rejected_uhd[0]==digest
+                        and self.now()<self.rejected_uhd[1]):
+                    denied=Future()
+                    denied.set_exception(SiteLoginRequired())
+                    futures[site]=denied
+                else:
+                    futures[site]=self.pool.submit(self.fetch,site,term,active[site])
             done, pending = wait(futures.values(), timeout=self.deadline)
             results, errors = [], {}
             for site, future in futures.items():
                 if future in done and not future.cancelled() and future.exception() is None:
                     results.extend(future.result())
                 elif future in done and not future.cancelled() and isinstance(future.exception(), SiteLoginRequired):
-                    errors[display[site]] = '站点未接受 API 请求，请检查授权方式和权限'
+                    errors[display[site]] = ('RSS 密钥无效或已过期，请在 UHD 的 RSS 页面生成新链接并更新 catalog.json'
+                                             if site=="uhd" else '站点未接受 API 请求，请检查授权方式和权限')
                 elif future in done and not future.cancelled() and isinstance(future.exception(), FeedPending):
                     errors[display[site]] = '订阅更新较慢，正在后台刷新，请稍后重新搜索'
                 elif future in done and not future.cancelled() and isinstance(future.exception(), FeedOffline):
@@ -136,6 +161,12 @@ class CatalogSearch:
             with self.lock:
                 for site,digest in scope:
                     self.health[site] = (digest, errors.get(display[site]))
+                    if site=="uhd" and futures[site] in done and not futures[site].cancelled():
+                        if isinstance(futures[site].exception(),SiteLoginRequired):
+                            if not self.rejected_uhd or self.rejected_uhd[0]!=digest or self.now()>=self.rejected_uhd[1]:
+                                self.rejected_uhd = (digest,self.now()+300)
+                        else:
+                            self.rejected_uhd = None
                 self.unfinished = tuple(pending)
                 if not errors:
                     self.cache[identity] = (self.now() + self.ttl, body)
@@ -162,7 +193,7 @@ class CatalogSearch:
                 enabled = site in active
                 digest,error = self.health.get(site,(None,None))
                 checked = enabled and hashlib.sha256(active[site].encode()).digest()==digest
-                recent = site not in ("mteam","dic") and not nexus.API_KEY.fullmatch(active.get(site,""))
+                recent = site not in ("mteam","dic","uhd") and not nexus.API_KEY.fullmatch(active.get(site,""))
                 mode = "最近 50 条 · RSS" if recent else "目录搜索"
                 message = "未配置" if not enabled else f"{mode} · 搜索时验证"
                 if site=="dic" and not checked:
@@ -184,11 +215,11 @@ searches = CatalogSearch(lookup)
 def sites():
     import dic_client
     path = Path('/config/catalog.json')
-    cfg = json.loads(path.read_text())
+    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     # DIC's credential stays in the separate browser. The local generation
     # only invalidates cached selections when that browser signs out.
     config={k:cfg[k].strip() for k in SERVER_SITES if k!="dic" and isinstance(cfg.get(k),str) and cfg[k].strip()}
-    nexus.configure(config,cfg,path.parent)
+    nexus.configure(config,cfg)
     generation=dic_client.scope()
     if generation:
         config["dic"]=generation
@@ -289,7 +320,9 @@ class Catalog(BaseHTTPRequestHandler):
                 else:
                     data=approved_metainfo(site,rid,active[site])
             stage="检查存储与下载服务"
-            if nexus.custom(site):
+            if site in ("uhd","nhd"):
+                job=queue.submit(data, provider={"uhd":"uhddolby.com","nhd":"nexushd.org"}[site])
+            elif nexus.custom(site):
                 job=queue.submit(data, provider=site)
             else:
                 job=queue.submit(data)

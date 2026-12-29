@@ -74,7 +74,7 @@ def candidates(site, rows):
                 coupon = dict(is_freeleech=r.get("free") is True,
                               will_use_coupon=r.get("eligible") is True and r.get("free") is not True,
                               coupon_note=r.get("coupon_note"))
-            out.append(dict(site_id=site,site_name=names.get(site,site),
+            out.append(dict(site_id=site,site_name=names.get(site,nexus.short_name(site)),
                             title=title,artist=artist,album=name,subtitle=subtitle,quality_badge=badge,
                             quality_score=quality,size_bytes=number(r.get("size")),seeders=seeders,
                             _release=rid, _enclosure=row.get("_enclosure") if uses_enclosure(site) else None,
@@ -95,13 +95,15 @@ class Picks:
             relevant = 2 if title == query else 1 if query in title else 0
             return (relevant, bool(r["_release"]), r["seeders"] > 0, r["quality_score"], min(100,r["seeders"]))
         results, seen = [], set()
-        by_site = {site: [] for site in labels(active)}
+        display = labels(active)
+        by_site = {site: [] for site in display}
         with self.lock:
             for entry in sorted(body["results"],key=key,reverse=True):
                 row = dict(entry)
                 site = row["site_id"]
                 if site not in active or len(by_site[site]) >= RESULT_LIMIT:
                     continue
+                row["site_name"]=display[site]
                 release = row.pop("_release")
                 enclosure = row.pop("_enclosure",None)
                 ref = (site,release or row["title"])
@@ -136,7 +138,7 @@ class Picks:
 class ProviderFailure(Exception):
     """Public text and fixed diagnostic codes only. Never include an upstream URL."""
     def __init__(self, site, stage, code, message):
-        super().__init__(f"{names.get(site,site)} · {stage}：{message}")
+        super().__init__(f"{names.get(site,nexus.short_name(site))} · {stage}：{message}")
         self.code = code
         self.stage = stage
 
@@ -258,7 +260,10 @@ def approved_metainfo(site, rid, key, *, use_coupon=False):
     else:
         raise Invalid("请在手机上登录该站点并选择已授权文件")
     # Only allow a bounded series of first-party M-Team HTTPS GETs.
-    data = _read(client,Request(url,headers={"User-Agent":USER_AGENT}),
+    request=Request(url,headers={"User-Agent":USER_AGENT})
+    if site=="uhd":
+        request.add_unredirected_header("X-API-Key",nexus.uhd_key(key))
+    data = _read(client,request,
                  site,"读取任务文件",MAX_BYTES,7,redirects=3 if site=="mteam" else 0)
     if not data.startswith(b"d"):
         kind = "json" if data.lstrip().startswith(b"{") else "format"
