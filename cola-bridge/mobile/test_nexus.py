@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch, Mock
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +31,42 @@ def api_body(host):
 
 
 class ProviderConfig(TestCase):
+    def test_slow_feed_does_not_delay_another_site_or_queue_twice(self):
+        release = Event()
+        store = feeds.FeedCache(budget=0.02)
+        self.addCleanup(store.pool.shutdown)
+        def slow(site,key):
+            if site=="52pt":
+                release.wait(timeout=2)
+            return []
+        with patch("feeds.fetch",side_effect=slow) as requests:
+            try:
+                for term in ("first","second"):
+                    with self.assertRaises(catalog.FeedPending):
+                        store.search("52pt",term,RSS)
+                store.budget=0.5
+                self.assertEqual(store.search("pthive","new",RSS),[])
+            finally:
+                release.set()
+            self.assertEqual(store.search("52pt","third",RSS),[])
+            self.assertEqual(requests.call_count,2)
+
+    def test_feed_cooldown_is_per_account_and_expires(self):
+        clock = [10]
+        store = feeds.FeedCache(now=lambda:clock[0])
+        self.addCleanup(store.pool.shutdown)
+        with patch("feeds.fetch",side_effect=[TimeoutError("private"),[],TimeoutError(),[]]) as requests:
+            for _ in range(2):
+                with self.assertRaises(catalog.FeedOffline):
+                    store.search("52pt","first",RSS)
+            self.assertEqual(requests.call_count,1)
+            self.assertEqual(store.search("52pt","second","b"*32),[])
+            with self.assertRaises(catalog.FeedOffline):
+                store.search("52pt","third",RSS)
+            clock[0]+=61
+            self.assertEqual(store.search("52pt","fourth",RSS),[])
+            self.assertEqual(requests.call_count,4)
+
     def test_live_file_addition_rotation_and_removal(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "catalog.json"

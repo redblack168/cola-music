@@ -16,7 +16,7 @@ class NoRedirect(HTTPRedirectHandler):
 names = {"mteam": "M-Team", "dic": "DIC Music", "1ptba": "1PTBA", "52pt": "52PT",
          "lunacd": "LunaCD", "pthive": "PTHive"}
 SERVER_SITES = tuple(names)
-USER_AGENT = "ColaMusic/0.4.17 (fnOS; private library catalog)"
+USER_AGENT = "ColaMusic/0.4.18 (fnOS; private library catalog)"
 
 
 def labels(active):
@@ -25,6 +25,14 @@ def labels(active):
 
 class SiteLoginRequired(Exception):
     """Do not follow a cookie login page or forward the API key."""
+
+
+class FeedPending(Exception):
+    """A private RSS refresh is running outside the phone request."""
+
+
+class FeedOffline(Exception):
+    """Private feed temporarily unreachable."""
 
 
 def lookup(site, term, key):
@@ -118,6 +126,10 @@ class CatalogSearch:
                     results.extend(future.result())
                 elif future in done and not future.cancelled() and isinstance(future.exception(), SiteLoginRequired):
                     errors[display[site]] = '站点未接受 API 请求，请检查授权方式和权限'
+                elif future in done and not future.cancelled() and isinstance(future.exception(), FeedPending):
+                    errors[display[site]] = '订阅更新较慢，正在后台刷新，请稍后重新搜索'
+                elif future in done and not future.cancelled() and isinstance(future.exception(), FeedOffline):
+                    errors[display[site]] = '站点暂时没有响应，请稍后重新搜索'
                 else:
                     errors[display[site]] = '目录查询失败，请检查网络和站点授权'
             body = dict(query=term, results=results, site_errors=errors)
@@ -150,14 +162,16 @@ class CatalogSearch:
                 enabled = site in active
                 digest,error = self.health.get(site,(None,None))
                 checked = enabled and hashlib.sha256(active[site].encode()).digest()==digest
-                mode = "目录搜索" if site in ("mteam","dic") or nexus.API_KEY.fullmatch(active.get(site,"")) else "最近 50 条 · RSS"
+                recent = site not in ("mteam","dic") and not nexus.API_KEY.fullmatch(active.get(site,""))
+                mode = "最近 50 条 · RSS" if recent else "目录搜索"
                 message = "未配置" if not enabled else f"{mode} · 搜索时验证"
                 if site=="dic" and not checked:
                     checked,error=True,None
                     message="fnOS 已登录"
                 elif checked:
                     message = error or f"{mode} · 最近查询成功"
-                row=dict(id=site,name=label,enabled=enabled,ok=checked and not error,message=message)
+                row=dict(id=site,name=label,enabled=enabled,ok=checked and not error,message=message,
+                         recent_only=recent)
                 if site=="dic" and enabled:
                     row["fl_tokens"]=dic_client.balance()
                 result.append(row)

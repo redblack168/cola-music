@@ -1,8 +1,10 @@
 # Cola Music mobile bridge
 
-This is the Python 3.12 service for the Android 0.4.12 through 0.4.14 test clients. It runs independently of the older bridge in the parent directory. The catalog and queue use the Python standard library. The optional DIC browser is a separate, isolated process.
+This is the Python 3.12 service for the Android 0.4.12 through 0.4.18 test clients. It runs independently of the older bridge in the parent directory. The catalog and queue use the Python standard library. The optional DIC browser is a separate, isolated process.
 
-The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns the three best matches overall in `results` and up to ten for each provider in `site_results`. Built-in IDs are `mteam`, `dic`, `1ptba`, `52pt`, `lunacd` and `pthive`. Android 0.4.17 discovers additional source filters from the server. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. The phone can collect choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
+The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns up to ten ranked matches overall in `results` and up to ten for each provider in `site_results`. Built-in IDs are `mteam`, `dic`, `1ptba`, `52pt`, `lunacd` and `pthive`. Android 0.4.17 discovers additional source filters from the server. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. Android 0.4.18 starts with no downloads selected and retains the listener's explicit choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
+
+Slow RSS requests continue in the background after 1.2 seconds. Repeated searches share the same pending request. A failed feed cools down separately so a timeout on one site does not stall the others. The status field `recent_only` distinguishes cached listings from title search.
 
 ### Adding a compatible NexusPHP site
 
@@ -21,6 +23,12 @@ The server accepts up to eight extra hostnames of up to 48 characters each. It i
 - Only use this with material you are authorized to download and share. The server also accepts explicitly confirmed private v1 torrent files, up to 4 MiB, with allowlisted HTTPS trackers and audio plus permitted sidecars. It rejects web seeds, traversal, symlinks, unsupported files and existing destination names.
 - The service passes an incomplete path and a final music path per task to qBittorrent 4.6.4. It never sets global preferences. Both paths must already exist and be writable by qBittorrent. The temporary location must be outside the scanned library. The bridge needs only read access to both locations.
 - The queue reconciles submissions using the info hash and waits for qBittorrent completion. It validates the final file type and length. A separate process looks up the exact path and byte count in the first Navidrome library. Playback uses that track's ID through the listener's signed-in music server. A scan may be needed before the ID appears.
+
+## Indexing completed downloads
+
+The bridge wakes on submission, polls every two seconds for queued and indexing jobs, and checks file paths and sizes before accepting the music server's track IDs. It uses a four-second interval during downloads and thirty seconds when idle. The Android client can request an incremental scan using the current music server account.
+
+For a native fnOS installation, the optional host-side `auto_index.py` can run once per minute as the library owner. Use its `--help` to see the required paths. Keep the script, ledger and retry state private. It checks only jobs already marked indexing, waits 18 seconds for the watcher or phone, verifies the library and file sizes and asks Navidrome to scan pending album directories. A single file at the music root uses a quick scan. A private temporary directory isolates the metadata helper. The fallback makes at most three attempts per job, at least five minutes apart. Only Navidrome writes to its catalog. No background transfer or playback is initiated.
 
 ## Operations
 

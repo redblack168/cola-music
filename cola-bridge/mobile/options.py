@@ -18,6 +18,8 @@ from catalog import NoRedirect, USER_AGENT, names, labels, SiteLoginRequired
 from transfer import MAX_BYTES, Invalid, allowed_url, check
 from feeds import uses_enclosure, valid_link
 
+RESULT_LIMIT = 10
+
 
 def fold(s):
     return "".join(c for c in unicodedata.normalize("NFKC", s).casefold() if c.isalnum())
@@ -98,7 +100,7 @@ class Picks:
             for entry in sorted(body["results"],key=key,reverse=True):
                 row = dict(entry)
                 site = row["site_id"]
-                if site not in active or len(by_site[site]) >= 10:
+                if site not in active or len(by_site[site]) >= RESULT_LIMIT:
                     continue
                 release = row.pop("_release")
                 enclosure = row.pop("_enclosure",None)
@@ -115,7 +117,7 @@ class Picks:
                     row["selection_id"] = token
                 # One opaque selection per release, whichever tab the listener opens.
                 by_site[site].append(row)
-                if len(results) < 3:
+                if len(results) < RESULT_LIMIT:
                     results.append(row)
             while len(self.items)>1024:
                 self.items.popitem(last=False)

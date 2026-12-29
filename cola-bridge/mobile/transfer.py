@@ -208,6 +208,7 @@ class Queue:
             check(path.startswith("/") and len(Path(path).parts) >= 3 and
                   ".." not in Path(path).parts and str(Path(path)) == path)
         self.lock = threading.RLock()
+        self.wake = threading.Event()
         self.client_lock=threading.Lock()
         self.db = sqlite3.connect(ledger, check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS jobs(
@@ -262,6 +263,7 @@ class Queue:
             except OSError:
                 # A lost add response is ambiguous. Reconcile, never immediately submit twice.
                 pass
+            self.wake.set()
             return self.public(self.job(job_id))
 
     def update(self, jid, state, progress, message="", tracks=None):
@@ -310,16 +312,28 @@ class Queue:
             if len(tracks) == len(json.loads(row["audio"])):
                 self.update(job,"ready",1,"",tracks)
             else:
-                self.update(job,"indexing",1,"等待曲库扫描，请刷新曲库",tracks)
+                detail = f"正在加入曲库 · {len(tracks)}/{len(json.loads(row['audio']))}"
+                if row["detail"] != detail or json.loads(row["tracks"]) != tracks:
+                    self.update(job,"indexing",1,detail,tracks)
 
     def list(self):
         with self.lock:
             return [self.public(r) for r in self.db.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 100")]
 
+    def poll_delay(self):
+        with self.lock:
+            states = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT state FROM jobs WHERE state IN ('queued','downloading','indexing')")}
+        if "indexing" in states or "queued" in states:
+            return 2
+        return 4 if states else 30
+
     def monitor(self):
         while True:
+            self.wake.clear()
             try:
                 self.refresh()
+                delay=self.poll_delay()
             except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
-                pass
-            time.sleep(8)
+                delay=8
+            self.wake.wait(delay)

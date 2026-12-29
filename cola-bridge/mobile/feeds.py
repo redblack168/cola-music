@@ -1,15 +1,17 @@
 """Private NexusPHP music feeds. Never expose an enclosure or a passkey to clients."""
 from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import re
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 import xml.etree.ElementTree as ET
 import nexus
 
-from catalog import NoRedirect, SiteLoginRequired, USER_AGENT
+from catalog import FeedOffline, FeedPending, NoRedirect, SiteLoginRequired, USER_AGENT
 
 HOSTS = {"1ptba": "1ptba.com", "52pt": "52pt.site", "pthive": "pthive.site"}
 MAX_FEED = 6 * 1024 * 1024
@@ -100,27 +102,49 @@ def fetch(site,key):
     host = HOSTS.get(site) or nexus.host(site)
     req = Request("https://"+host+"/torrentrss.php?"+params, headers={
         "User-Agent":USER_AGENT,"Accept":"application/rss+xml, application/xml, text/xml"})
-    with build_opener(ProxyHandler({}),NoRedirect(),*nexus.handlers(site)).open(req,timeout=4) as response:
+    with build_opener(ProxyHandler({}),NoRedirect(),*nexus.handlers(site)).open(req,timeout=12) as response:
         return parse_feed(site,response.read(MAX_FEED+1),key)
 
 
 class FeedCache:
     """One snapshot per provider and credential, refreshed on demand at most hourly."""
-    def __init__(self):
-        self.locks = {}
+    def __init__(self, budget=1.2, now=time.monotonic):
+        self.budget = budget
+        self.now = now
+        self.pool = ThreadPoolExecutor(max_workers=len(HOSTS)+nexus.MAX_EXTRA+1,
+                                       thread_name_prefix="rss")
         self.guard = threading.Lock()
         self.snapshots = {}
+
+    def _refresh(self,site,key):
+        # Store a sanitized failure, never an exception containing a credentialed URL.
+        try:
+            rows=fetch(site,key)
+            return self.now()+3600, rows, None
+        except HTTPError as exc:
+            with exc:
+                reason = SiteLoginRequired if exc.code in (301,302,303,307,308,401,403) else FeedOffline
+                return self.now()+(300 if exc.code==429 else 60), (), reason
+        except SiteLoginRequired:
+            return self.now()+300, (), SiteLoginRequired
+        except Exception:
+            return self.now()+60, (), FeedOffline
 
     def search(self,site,term,key):
         from options import fold, candidates
         digest=hashlib.sha256(key.encode()).digest()
         with self.guard:
-            lock=self.locks.setdefault(site,threading.Lock())
-        with lock:
-            expiry,scope,rows=self.snapshots.get(site,(0,None,()))
-            if scope!=digest or time.monotonic()>=expiry:
-                rows=fetch(site,key)
-                self.snapshots[site]=(time.monotonic()+3600,digest,rows)
+            scope,task=self.snapshots.get(site,(None,None))
+            if scope!=digest or task is None or (task.done() and self.now()>=task.result()[0]):
+                task=self.pool.submit(self._refresh,site,key)
+                self.snapshots[site]=(digest,task)
+        # A slow feed must not delay the other providers or block the next search.
+        done,_=wait((task,),timeout=self.budget)
+        if not done:
+            raise FeedPending()
+        _,rows,error=task.result()
+        if error:
+            raise error()
         terms = [word for part in term.split() if (word:=fold(part))]
         if not terms:
             return []

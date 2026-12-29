@@ -74,7 +74,7 @@ class Contract(TestCase):
         store=Picks()
         credentials={"mteam":"example"}
         result=store.present(dict(query="Fixture",results=found),credentials,True)["results"]
-        self.assertEqual([x["quality_badge"] for x in result],["24-bit FLAC","FLAC","WAV"])
+        self.assertEqual([x["quality_badge"] for x in result],["24-bit FLAC","FLAC","WAV","AAC","MP3"])
         self.assertNotIn("_release",str(result))
         token=result[0]["selection_id"]
         self.assertEqual(store.take(token,credentials),("mteam","103"))
@@ -118,6 +118,8 @@ class Contract(TestCase):
             self.addCleanup(queue.db.close)
             with patch("transfer.os.statvfs",return_value=Mock(f_bavail=2**36,f_frsize=1)):
                 a=queue.submit(sample())
+                self.assertTrue(queue.wake.is_set())
+                self.assertEqual(queue.poll_delay(),2)
                 self.assertEqual(a,queue.submit(sample()))
             q.add.assert_called_once_with(sample(),"/test/Library B/Music","/test/incoming")
             self.assertNotIn("hash",a)
@@ -125,9 +127,12 @@ class Contract(TestCase):
                                      progress=1.0,state="stalledUP")]
             queue.refresh()
             self.assertEqual(queue.list()[0]["state"],"indexing")
+            self.assertEqual(queue.poll_delay(),2)
+            self.assertIn("0/1",queue.list()[0]["detail"])
             with sqlite3.connect(db) as conn:
                 conn.execute("insert into media_file values('id','Fixture','Test','from_b/fixture.wav',5,0,1)")
             queue.refresh()
             self.assertEqual(queue.list()[0]["tracks"][0]["id"],"id")
             self.assertEqual(queue.list()[0]["state"],"ready")
+            self.assertEqual(queue.poll_delay(),30)
             verifier.assert_called_once_with("fixture.wav",5)
