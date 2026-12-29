@@ -162,7 +162,7 @@ class Feeds(unittest.TestCase):
                 active=catalog.sites()
                 self.assertNotIn("dic",active)
                 rows=catalog.searches.statuses(active)
-                self.assertEqual({x["id"] for x in rows},{"1ptba","52pt","dic","mteam"})
+                self.assertEqual({x["id"] for x in rows},{"1ptba","52pt","dic","mteam","lunacd","pthive"})
                 self.assertFalse(next(x["enabled"] for x in rows if x["id"]=="dic"))
                 scope.return_value="new-session"
                 self.assertEqual(catalog.sites()["dic"],"new-session")

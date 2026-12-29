@@ -1,5 +1,6 @@
 """LAN-only Cola Music catalog with optional confirmed transfers."""
 import hashlib, hmac, ipaddress, json, threading, time
+import nexus
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError, wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,9 +13,14 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *a, **kw):
         return None
 
-names = {"mteam": "M-Team", "dic": "DIC Music", "1ptba": "1PTBA", "52pt": "52PT"}
+names = {"mteam": "M-Team", "dic": "DIC Music", "1ptba": "1PTBA", "52pt": "52PT",
+         "lunacd": "LunaCD", "pthive": "PTHive"}
 SERVER_SITES = tuple(names)
-USER_AGENT = "ColaMusic/0.4.12 (fnOS; private library catalog)"
+USER_AGENT = "ColaMusic/0.4.17 (fnOS; private library catalog)"
+
+
+def labels(active):
+    return {**names, **{site:site for site in active if nexus.custom(site)}}
 
 
 class SiteLoginRequired(Exception):
@@ -22,10 +28,12 @@ class SiteLoginRequired(Exception):
 
 
 def lookup(site, term, key):
-    from feeds import HOSTS,cache
+    from feeds import uses_enclosure,cache
     from options import candidates
     try:
-        if site in HOSTS:
+        if uses_enclosure(site):
+            if nexus.API_KEY.fullmatch(key):
+                return candidates(site, nexus.api_rows(site,term,key))
             return cache.search(site,term,key)
         if site=="dic":
             import dic_client
@@ -60,7 +68,7 @@ class CatalogSearch:
         self.fetch, self.now = fetch, now
         self.ttl, self.capacity, self.deadline = ttl, capacity, deadline
         self.lock = threading.Lock()
-        self.pool = ThreadPoolExecutor(max_workers=len(names), thread_name_prefix="catalog")
+        self.pool = ThreadPoolExecutor(max_workers=len(names)+nexus.MAX_EXTRA, thread_name_prefix="catalog")
         self.cache = OrderedDict()
         self.health = {}
         self.next_allowed = 0.0
@@ -68,7 +76,8 @@ class CatalogSearch:
         self.unfinished = ()
 
     def search(self, term, selected, active):
-        sites = tuple(s for s in SERVER_SITES if s in selected and s in active)
+        display = labels(active)
+        sites = tuple(s for s in display if s in selected and s in active)
         if not sites:
             raise ValueError("No configured sites selected")
         # Share no results across a credential rotation. Never persist queries or keys.
@@ -108,13 +117,13 @@ class CatalogSearch:
                 if future in done and not future.cancelled() and future.exception() is None:
                     results.extend(future.result())
                 elif future in done and not future.cancelled() and isinstance(future.exception(), SiteLoginRequired):
-                    errors[names[site]] = '站点未接受 API 请求，请检查授权方式和权限'
+                    errors[display[site]] = '站点未接受 API 请求，请检查授权方式和权限'
                 else:
-                    errors[names[site]] = '目录查询失败，请检查网络和站点授权'
+                    errors[display[site]] = '目录查询失败，请检查网络和站点授权'
             body = dict(query=term, results=results, site_errors=errors)
             with self.lock:
                 for site,digest in scope:
-                    self.health[site] = (digest, errors.get(names[site]))
+                    self.health[site] = (digest, errors.get(display[site]))
                 self.unfinished = tuple(pending)
                 if not errors:
                     self.cache[identity] = (self.now() + self.ttl, body)
@@ -133,7 +142,7 @@ class CatalogSearch:
         import dic_client
         result = []
         with self.lock:
-            for site,label in names.items():
+            for site,label in labels(active).items():
                 if site=="dic" and site not in active:
                     result.append(dict(id=site,name=label,enabled=False,ok=False,
                                        message="请在 fnOS 的专用浏览器中登录 DIC Music"))
@@ -141,7 +150,7 @@ class CatalogSearch:
                 enabled = site in active
                 digest,error = self.health.get(site,(None,None))
                 checked = enabled and hashlib.sha256(active[site].encode()).digest()==digest
-                mode = "目录搜索" if site in ("mteam","dic") else "最近 50 条音乐 · RSS"
+                mode = "目录搜索" if site in ("mteam","dic") or nexus.API_KEY.fullmatch(active.get(site,"")) else "最近 50 条 · RSS"
                 message = "未配置" if not enabled else f"{mode} · 搜索时验证"
                 if site=="dic" and not checked:
                     checked,error=True,None
@@ -160,10 +169,12 @@ searches = CatalogSearch(lookup)
 
 def sites():
     import dic_client
-    cfg = json.loads(Path('/config/catalog.json').read_text())
+    path = Path('/config/catalog.json')
+    cfg = json.loads(path.read_text())
     # DIC's credential stays in the separate browser. The local generation
     # only invalidates cached selections when that browser signs out.
     config={k:cfg[k].strip() for k in SERVER_SITES if k!="dic" and isinstance(cfg.get(k),str) and cfg[k].strip()}
+    nexus.configure(config,cfg,path.parent)
     generation=dic_client.scope()
     if generation:
         config["dic"]=generation
@@ -219,7 +230,7 @@ class Catalog(BaseHTTPRequestHandler):
         args=parse_qs(url.query)
         term=args.get('q',[''])[0].strip()
         if not 1<=len(term)<=96:return self.answer(400,{'detail':'请输入 1 到 96 个字符'})
-        selected=set(args.get('sites',[','.join(names)])[0].split(','))
+        selected=set(args.get('sites',[','.join(active)])[0].split(','))
         if not selected.intersection(active):
             return self.answer(503,{'detail':'Bridge 已连接，尚未配置所选 PT 站点的目录 API 密钥'})
         try:
@@ -264,7 +275,10 @@ class Catalog(BaseHTTPRequestHandler):
                 else:
                     data=approved_metainfo(site,rid,active[site])
             stage="检查存储与下载服务"
-            job=queue.submit(data)
+            if nexus.custom(site):
+                job=queue.submit(data, provider=site)
+            else:
+                job=queue.submit(data)
         except ProviderFailure as exc:
             print("submit",site,exc.stage,exc.code,flush=True)
             return self.answer(502,{'detail':str(exc)})

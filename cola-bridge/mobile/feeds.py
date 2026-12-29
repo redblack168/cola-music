@@ -1,19 +1,22 @@
 """Private NexusPHP music feeds. Never expose an enclosure or a passkey to clients."""
 from dataclasses import dataclass, field
 import hashlib
-import html
 import re
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 import xml.etree.ElementTree as ET
+import nexus
 
 from catalog import NoRedirect, SiteLoginRequired, USER_AGENT
-from transfer import check
 
-HOSTS = {"1ptba": "1ptba.com", "52pt": "52pt.site"}
+HOSTS = {"1ptba": "1ptba.com", "52pt": "52pt.site", "pthive": "pthive.site"}
 MAX_FEED = 6 * 1024 * 1024
+
+
+def uses_enclosure(site):
+    return site in HOSTS or site == "lunacd" or nexus.custom(site)
 
 
 @dataclass(frozen=True)
@@ -24,17 +27,23 @@ class Enclosure:
 
 def valid_link(site, target):
     """Only a provider-issued HTTPS enclosure at its exact origin is usable."""
-    if not isinstance(target, Enclosure) or site not in HOSTS:
+    if not isinstance(target, Enclosure) or not uses_enclosure(site) or not isinstance(target.url, str):
         return False
     if (not re.fullmatch("[1-9][0-9]{0,19}", target.release)
             or len(target.url)>4096 or not target.url.isascii()
             or re.search(r"[\x00-\x20\\\x7f]", target.url)):
         return False
-    u = urlsplit(target.url)
-    if (u.scheme != "https" or u.netloc not in (HOSTS[site], "www."+HOSTS[site])
+    try:
+        u = urlsplit(target.url)
+    except ValueError:
+        return False
+    origins = (HOSTS[site], "www."+HOSTS[site]) if site in HOSTS else (nexus.host(site),)
+    if (u.scheme != "https" or u.netloc not in origins
             or u.path != "/download.php" or u.fragment):
         return False
     params = parse_qs(u.query,keep_blank_values=True)
+    if site == "lunacd" and "downhash" in params:
+        return bool(re.fullmatch(r"downhash=[A-Za-z0-9.%_=+/-]{10,2048}", u.query))
     if "id" in params and params["id"] != [target.release]:
         return False
     if any(len(values)!=1 for values in params.values()):
@@ -57,7 +66,11 @@ def parse_feed(site, data, key):
     for item in channel.findall("item")[:50]:
         try:
             cat = item.find("category")
-            if cat is None or parse_qs(urlsplit(cat.get("domain","")).query).get("cat")!=["408"]:
+            if cat is None:
+                continue
+            ids = parse_qs(urlsplit(cat.get("domain","")).query).get("cat", [])
+            title = nexus.clean(item.findtext("title",""),key)
+            if len(ids) != 1 or not nexus.music_category(site,ids[0],cat.text or "",title):
                 continue
             detail = urlsplit(item.findtext("link","").strip())
             rid = parse_qs(detail.query).get("id",[""])[0]
@@ -67,9 +80,7 @@ def parse_feed(site, data, key):
             ref = Enclosure(rid,enc.get("url",""))
             if not valid_link(site, ref):
                 continue
-            title = html.unescape(item.findtext("title","")).strip()[:300]
-            if (not title or key in title or re.search(
-                    r"https?://|(?:passkey|downhash|authkey)\s*=|[0-9a-f]{32,}",title,re.I)):
+            if not title:
                 continue
             rows.append({"name":title,"id":rid,"size":enc.get("length"),"_enclosure":ref})
         except (ValueError, TypeError):
@@ -83,24 +94,29 @@ def fetch(site,key):
     if not re.fullmatch(r"[0-9a-fA-F]{32}",key):
         raise SiteLoginRequired()
     # These servers ignore keyword searches. Fetch only music, not the user's query.
-    params = urlencode(dict(cat408=1,rows=50,paid=0,sticky=0,ismalldescr=1,
-                            linktype="dl",passkey=key))
-    req = Request("https://"+HOSTS[site]+"/torrentrss.php?"+params, headers={
+    categories = {"cat408":1} if site in ("1ptba","52pt","lunacd") else {}
+    params = urlencode(dict(rows=50,paid=0,sticky=0,ismalldescr=1,
+                            linktype="dl",passkey=key,**categories))
+    host = HOSTS.get(site) or nexus.host(site)
+    req = Request("https://"+host+"/torrentrss.php?"+params, headers={
         "User-Agent":USER_AGENT,"Accept":"application/rss+xml, application/xml, text/xml"})
-    with build_opener(ProxyHandler({}),NoRedirect()).open(req,timeout=4) as response:
+    with build_opener(ProxyHandler({}),NoRedirect(),*nexus.handlers(site)).open(req,timeout=4) as response:
         return parse_feed(site,response.read(MAX_FEED+1),key)
 
 
 class FeedCache:
     """One snapshot per provider and credential, refreshed on demand at most hourly."""
     def __init__(self):
-        self.locks = {k:threading.Lock() for k in HOSTS}
+        self.locks = {}
+        self.guard = threading.Lock()
         self.snapshots = {}
 
     def search(self,site,term,key):
         from options import fold, candidates
         digest=hashlib.sha256(key.encode()).digest()
-        with self.locks[site]:
+        with self.guard:
+            lock=self.locks.setdefault(site,threading.Lock())
+        with lock:
             expiry,scope,rows=self.snapshots.get(site,(0,None,()))
             if scope!=digest or time.monotonic()>=expiry:
                 rows=fetch(site,key)

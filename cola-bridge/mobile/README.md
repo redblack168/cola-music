@@ -2,12 +2,21 @@
 
 This is the Python 3.12 service for the Android 0.4.12 through 0.4.14 test clients. It runs independently of the older bridge in the parent directory. The catalog and queue use the Python standard library. The optional DIC browser is a separate, isolated process.
 
-The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns the three best matches overall in `results` and up to three for each provider in `site_results`. Keys are `mteam`, `dic`, `1ptba` and `52pt`. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. The phone can collect choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
+The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns the three best matches overall in `results` and up to ten for each provider in `site_results`. Built-in IDs are `mteam`, `dic`, `1ptba`, `52pt`, `lunacd` and `pthive`. Android 0.4.17 discovers additional source filters from the server. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. The phone can collect choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
+
+### Adding a compatible NexusPHP site
+
+1. In the owner-only NAS directory mounted at `/config`, create `<exact-hostname>.txt`. For example, a site whose HTTPS member page is on `music.example.org` uses `music.example.org.txt`. Include `www` if the site uses it. The hostname determines which server receives this credential. Verify the spelling before saving.
+2. Save only the site's API token or 32-character hexadecimal RSS passkey on one line in UTF-8. Keep each file private. Do not include a URL, password, cookies or a header prefix. An API token queries the standard NexusPHP v1 listing endpoint by title. RSS searches a local snapshot of up to 50 recent listings, refreshed hourly. Results are restricted to recognized music categories or audio tags and first-party HTTPS selection links.
+3. Run a fresh extended search. No restart or APK change is needed. Removing the file disables that custom site on the next request. For built-in sites a valid file overrides the matching JSON credential. Removing the file restores any JSON value.
+
+The server accepts up to eight extra hostnames of up to 48 characters each. It ignores malformed files and symbolic links. Sites with different APIs, interactive sign-in requirements, special categories or external download hosts can require a dedicated adapter. Verify site permissions and use only authorized material. The phone can select results and cannot set arbitrary server destinations.
 
 ## Scope
 
 - M-Team uses its API key for search and the initial authorization POST. Signed file requests omit credentials. Only the signed M-Team API can redirect the final HTTPS GET to its regional file service. Other redirects remain restricted. A failed provider leaves the other results visible.
 - 1PTBA and 52PT use separate, private RSS feeds. The bridge requests up to 50 items in the music category from each site, caches them in memory for an hour and filters titles locally. Older items outside those feeds cannot be found this way. Each selection keeps the original enclosure in memory on the server.
+- LunaCD uses authenticated title search and HQ Audio listings. PTHive uses the private RSS feed and recognizes its album, single and collection categories. Site-issued links stay in memory until selection or expiry. The API authorization header is confined to the listing request.
 - DIC Music uses its own persistent browser profile on the NAS. A tracker passkey does not sign in to the web catalog. The browser makes same-site catalog requests and shares only the necessary fields through a private Unix socket. The bridge invalidates outstanding selections when the login changes.
 - Only use this with material you are authorized to download and share. The server also accepts explicitly confirmed private v1 torrent files, up to 4 MiB, with allowlisted HTTPS trackers and audio plus permitted sidecars. It rejects web seeds, traversal, symlinks, unsupported files and existing destination names.
 - The service passes an incomplete path and a final music path per task to qBittorrent 4.6.4. It never sets global preferences. Both paths must already exist and be writable by qBittorrent. The temporary location must be outside the scanned library. The bridge needs only read access to both locations.
@@ -23,7 +32,8 @@ Run the catalog with this directory on the module path and `python -B -c 'import
 | --- | --- |
 | `/config/service.json` | Private settings with `bind`, `lan`, `enable`, `qbit_port`, `incoming`, `destination`, `alias` and optional `limit_bytes`. Paths use qBittorrent's namespace. |
 | `/config/digest` | SHA-256 hex digest of a high-entropy pairing key. |
-| `/config/catalog.json` | M-Team API key and 1PTBA / 52PT RSS passkeys. Old DIC passkey entries are ignored. |
+| `/config/catalog.json` | M-Team API key and 1PTBA / 52PT RSS passkeys. LunaCD and PTHive support the keys `lunacd.cc` and `pthive.site` or their built-in IDs. Old DIC passkey entries are ignored. |
+| `/config/<hostname>.txt` | Optional NexusPHP token or RSS passkey. Read on each request. |
 | `/dic` | Optional private directory shared read-only from the browser's `/ipc`. Contains the socket, session generation marker and optional numeric freeleech balance. |
 | `/config/qbit.json` | Loopback WebUI credentials. Use owner-only permissions. |
 | `/state` | Persistent private job ledger. |

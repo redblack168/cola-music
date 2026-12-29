@@ -2,6 +2,7 @@
 import hashlib
 import html
 import json
+import nexus
 import re
 import secrets
 import threading
@@ -13,9 +14,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 from urllib.error import HTTPError
 from http.client import HTTPException
 
-from catalog import NoRedirect, USER_AGENT, names, SiteLoginRequired
+from catalog import NoRedirect, USER_AGENT, names, labels, SiteLoginRequired
 from transfer import MAX_BYTES, Invalid, allowed_url, check
-from feeds import HOSTS, valid_link
+from feeds import uses_enclosure, valid_link
 
 
 def fold(s):
@@ -45,7 +46,7 @@ def audio_hint(text):
 
 def candidates(site, rows):
     out = []
-    for row in rows[:50 if site in HOSTS else 25]:
+    for row in rows[:50 if uses_enclosure(site) else 25]:
         if not isinstance(row,dict):
             continue
         dic = site == "dic"
@@ -64,17 +65,17 @@ def candidates(site, rows):
                                 ("format","encoding","media","smallDescr","remasterTitle")).strip()[:160]
             badge, quality = audio_hint(title+" "+subtitle)
             seeders = min(1000000,number((r.get("status") or {}).get("seeders") if not dic else r.get("seeders")))
-            if site in HOSTS and not valid_link(site,row.get("_enclosure")):
+            if uses_enclosure(site) and not valid_link(site,row.get("_enclosure")):
                 continue
             coupon = {}
             if dic:
                 coupon = dict(is_freeleech=r.get("free") is True,
                               will_use_coupon=r.get("eligible") is True and r.get("free") is not True,
                               coupon_note=r.get("coupon_note"))
-            out.append(dict(site_id=site,site_name=names[site],
+            out.append(dict(site_id=site,site_name=names.get(site,site),
                             title=title,artist=artist,album=name,subtitle=subtitle,quality_badge=badge,
                             quality_score=quality,size_bytes=number(r.get("size")),seeders=seeders,
-                            _release=rid, _enclosure=row.get("_enclosure") if site in HOSTS else None,
+                            _release=rid, _enclosure=row.get("_enclosure") if uses_enclosure(site) else None,
                             **coupon))
     return out
 
@@ -92,12 +93,12 @@ class Picks:
             relevant = 2 if title == query else 1 if query in title else 0
             return (relevant, bool(r["_release"]), r["seeders"] > 0, r["quality_score"], min(100,r["seeders"]))
         results, seen = [], set()
-        by_site = {site: [] for site in names}
+        by_site = {site: [] for site in labels(active)}
         with self.lock:
             for entry in sorted(body["results"],key=key,reverse=True):
                 row = dict(entry)
                 site = row["site_id"]
-                if site not in active or len(by_site[site]) >= 3:
+                if site not in active or len(by_site[site]) >= 10:
                     continue
                 release = row.pop("_release")
                 enclosure = row.pop("_enclosure",None)
@@ -133,7 +134,7 @@ class Picks:
 class ProviderFailure(Exception):
     """Public text and fixed diagnostic codes only. Never include an upstream URL."""
     def __init__(self, site, stage, code, message):
-        super().__init__(f"{names[site]} · {stage}：{message}")
+        super().__init__(f"{names.get(site,site)} · {stage}：{message}")
         self.code = code
         self.stage = stage
 
@@ -213,7 +214,7 @@ def _read(client, req, site, stage, maximum, timeout, *, redirects=0, seen=()):
 def approved_metainfo(site, rid, key, *, use_coupon=False):
     """Invoked only for the release the listener explicitly approved."""
     check(type(use_coupon) is bool and (not use_coupon or site=="dic"),"此站点不支持 DIC 令牌")
-    client = build_opener(ProxyHandler({}),NoRedirect())
+    client = build_opener(ProxyHandler({}),NoRedirect(),*nexus.handlers(site))
     if site == "mteam":
         check(isinstance(rid,str) and re.fullmatch("[1-9][0-9]{0,19}",rid))
         # Send a single form value. Putting the same id in the URL as well can
@@ -233,7 +234,7 @@ def approved_metainfo(site, rid, key, *, use_coupon=False):
         url=body.get("data")
         if not _mteam_link(url):
             raise ProviderFailure(site,"获取授权","origin","站点未返回可信的下载地址")
-    elif site in HOSTS:
+    elif uses_enclosure(site):
         check(valid_link(site,rid),"此音源链接已失效，请重新搜索")
         url=rid.url
     elif site=="dic":

@@ -103,12 +103,13 @@ class PhoneProtocol(TestCase):
         self.assertEqual(self.call("cola/select", b"a"*513)[0], 413)
         self.queue.submit.assert_not_called()
 
-    def test_three_providers_bulk_submit_and_index_offline(self):
+    def test_five_providers_bulk_submit_and_index_offline(self):
         import feeds
         import transfer
         from test_providers import xml
 
-        cfg = {"1ptba": "private1", "52pt": "private2", "dic": "session"}
+        cfg = {"1ptba": "private1", "52pt": "private2", "dic": "session",
+               "lunacd": "1|"+"a"*40, "pthive": "private3"}
         client = Mock()
         client.get.return_value = []
         jobs = transfer.Queue(client, "/test/Library B/Music", "from_b", "/test/library.sock",
@@ -119,12 +120,15 @@ class PhoneProtocol(TestCase):
 
         def feed(site, key):
             url = "https://" + feeds.HOSTS[site] + "/download.php?id=23&amp;passkey=" + key
-            return feeds.parse_feed(site, xml(site, url, "Fixture " + site + " FLAC"), key)
+            return feeds.parse_feed(site, xml(site, url, "Fixture " + site + " FLAC",
+                                               "410" if site=="pthive" else "408"), key)
 
         def metadata(req, **kwargs):
-            site = next(site for site, host in feeds.HOSTS.items() if host in req.full_url)
+            hosts = {**feeds.HOSTS, "lunacd":"www.lunacd.cc"}
+            site = next(site for site, host in hosts.items() if host in req.full_url)
+            self.assertIsNone(req.get_header("Authorization"))
             return io.BytesIO(sample((site + ".flac").encode(),
-                                     announce=("https://" + feeds.HOSTS[site] + "/announce").encode()))
+                                     announce=("https://" + hosts[site] + "/announce").encode()))
 
         def dic(action, generation, **params):
             self.assertEqual(generation, cfg["dic"])
@@ -135,27 +139,34 @@ class PhoneProtocol(TestCase):
 
         with (patch.multiple(catalog, sites=lambda: cfg, searches=search, queue=jobs),
               patch("feeds.cache", feeds.FeedCache()), patch("feeds.fetch", side_effect=feed),
+              patch("nexus.build_opener") as api,
               patch("dic_client.request", side_effect=dic),
               patch("options.build_opener") as opener,
               patch("transfer.os.statvfs", return_value=Mock(f_bavail=2**36, f_frsize=1)),
               patch("transfer.os.path.lexists", return_value=False),
               patch("transfer.library.verify"),
               patch("transfer.library.indexed", side_effect=lambda files: [{"id": files[0][0]}])):
+            api.return_value.open.return_value = io.BytesIO(json.dumps({"ret":0,"data":{"data":[{
+                "id":23,"category":408,"name":"Fixture","small_descr":"FLAC",
+                "download_url":"https://www.lunacd.cc/download.php?downhash=fixture.123456"
+            }]}}).encode())
             opener.return_value.open.side_effect = metadata
             code, result = self.call("search?q=Fixture")
             self.assertEqual(code, 200)
             self.assertEqual(result["site_errors"], {})
-            self.assertEqual({row["site_id"] for row in result["results"]}, set(cfg))
+            choices = [row for page in result["site_results"].values() for row in page]
+            self.assertEqual({row["site_id"] for row in choices}, set(cfg))
+            self.assertNotIn("downhash", str(result))
             self.assertNotIn("passkey", str(result))
             self.assertNotIn("session", str(result))
             opener.return_value.open.assert_not_called()
             client.add.assert_not_called()
-            for row in result["results"]:
+            for row in choices:
                 payload = json.dumps({"selection_id": row["selection_id"]}).encode()
                 self.assertEqual(self.call("cola/select", payload, confirm=False)[0], 403)
                 code, job = self.call("cola/select", payload)
                 self.assertEqual((code, job["name"]), (202, row["site_id"]+".flac"))
-            self.assertEqual(client.add.call_count, 3)
+            self.assertEqual(client.add.call_count, len(cfg))
             client.get.return_value = [
                 dict(hash=transfer.parse(call.args[0])["hash"], save_path=jobs.root,
                      progress=1, state="stalledUP") for call in client.add.call_args_list]
@@ -175,16 +186,16 @@ class PhoneProtocol(TestCase):
         keys={site:"test" for site in catalog.names}
         rows=[]
         for site in keys:
-            for rid in range(1,6):
+            for rid in range(1,14):
                 row=candidates("mteam",[dict(name=f"Test {rid}",id=rid)])[0]
                 row.update(site_id=site,site_name=catalog.names[site],seeders=5 if site=="mteam" else 1)
                 rows.append(row)
         picks=Picks()
         payload=picks.present(dict(query="Test",results=rows+rows),keys,True)
         self.assertEqual(len(payload["results"]),3)
-        self.assertEqual(payload["results"],payload["site_results"]["mteam"])
-        self.assertEqual({k:len(v) for k,v in payload["site_results"].items()},{s:3 for s in keys})
-        self.assertEqual(len(picks.items),12)
+        self.assertEqual(payload["results"],payload["site_results"]["mteam"][:3])
+        self.assertEqual({k:len(v) for k,v in payload["site_results"].items()},{s:10 for s in keys})
+        self.assertEqual(len(picks.items),10*len(keys))
         self.assertNotIn("_release",json.dumps(payload))
         self.assertNotIn("_enclosure",json.dumps(payload))
         empty=picks.present(dict(query="Test",results=[]),keys,True)

@@ -21,7 +21,8 @@ AUDIO = {".flac", ".wav", ".mp3", ".ogg", ".opus", ".aac", ".m4a", ".alac", ".ai
          ".ape", ".wv", ".dsf", ".dff", ".wma", ".mpc", ".mka", ".tak"}
 EXTRAS = {".cue", ".jpg", ".jpeg", ".png", ".webp", ".txt", ".log", ".md5", ".lrc", ".nfo",
           ".sfv", ".pdf", ".gif", ".m3u", ".m3u8", ".accurip", ".bmp", ".tif", ".tiff"}
-SITES = ("m-team.cc", "m-team.io", "dicmusic.com", "tracker.52dic.vip", "1ptba.com", "52pt.site")
+SITES = ("m-team.cc", "m-team.io", "dicmusic.com", "tracker.52dic.vip", "1ptba.com", "52pt.site",
+         "lunacd.cc", "pthive.site")
 
 
 class Invalid(ValueError):
@@ -94,7 +95,7 @@ def component(raw):
     return value
 
 
-def parse(data):
+def parse(data, *, provider=None):
     top, info_bytes = decode(data)
     info = top[b"info"]
     check(isinstance(info, dict) and info.get(b"private") == 1, "仅接受授权的私有音乐任务")
@@ -103,7 +104,9 @@ def parse(data):
     for tier in top.get(b"announce-list", []):
         check(isinstance(tier, list))
         trackers.extend(tier)
-    check(all(isinstance(t, bytes) and allowed_url(t.decode("ascii")) for t in trackers),
+    # A custom source is allowed only for its own confirmed selection, never a manual import.
+    origins = (provider.removeprefix("www."),) if provider else SITES
+    check(all(isinstance(t, bytes) and allowed_url(t.decode("ascii"),origins) for t in trackers),
           "不支持此来源")
     check(b"meta version" not in info, "此版本仅支持 v1 文件")
     name = component(info[b"name"])
@@ -220,9 +223,9 @@ class Queue:
     def job(self, key):
         return self.db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
 
-    def submit(self, data):
+    def submit(self, data, *, provider=None):
         try:
-            item = parse(data)
+            item = parse(data, provider=provider)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             if isinstance(exc, Invalid):
                 raise
