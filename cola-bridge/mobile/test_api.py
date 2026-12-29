@@ -170,3 +170,40 @@ class PhoneProtocol(TestCase):
         with patch.object(catalog, "queue", None):
             self.assertFalse(self.call("status")[1]["selected_download"])
             self.assertEqual(self.call("cola/select", b"{}")[0], 405)
+
+    def test_source_tabs_keep_same_id_and_limit_each_site(self):
+        keys={site:"test" for site in catalog.names}
+        rows=[]
+        for site in keys:
+            for rid in range(1,6):
+                row=candidates("mteam",[dict(name=f"Test {rid}",id=rid)])[0]
+                row.update(site_id=site,site_name=catalog.names[site],seeders=5 if site=="mteam" else 1)
+                rows.append(row)
+        picks=Picks()
+        payload=picks.present(dict(query="Test",results=rows+rows),keys,True)
+        self.assertEqual(len(payload["results"]),3)
+        self.assertEqual(payload["results"],payload["site_results"]["mteam"])
+        self.assertEqual({k:len(v) for k,v in payload["site_results"].items()},{s:3 for s in keys})
+        self.assertEqual(len(picks.items),12)
+        self.assertNotIn("_release",json.dumps(payload))
+        self.assertNotIn("_enclosure",json.dumps(payload))
+        empty=picks.present(dict(query="Test",results=[]),keys,True)
+        self.assertEqual(empty["site_results"],{s:[] for s in keys})
+
+    def test_coupon_requires_boolean_confirmed_eligible_dic_selection(self):
+        rows=candidates("dic",[dict(groupName="Fixture",torrents=[
+            dict(torrentId="23",eligible=True),dict(torrentId="24",free=True,eligible=True)])])
+        self.lookup.search.return_value=dict(query="fixture",results=rows,site_errors={})
+        with (patch.object(catalog,"sites",return_value={"dic":"session"}),
+              patch("dic_client.request",return_value=sample()) as api):
+            results=self.call("search?q=fixture")[1]["site_results"]["dic"]
+            self.assertEqual([r["will_use_coupon"] for r in results],[True,False])
+            def body(index,value):
+                return json.dumps(dict(selection_id=results[index]["selection_id"],use_coupon=value)).encode()
+            self.assertEqual(self.call("cola/select",body(0,True),confirm=False)[0],403)
+            self.assertEqual(self.call("cola/select",body(0,"true"))[0],400)
+            self.assertEqual(self.call("cola/select",body(1,True))[0],400)
+            api.assert_not_called()
+            self.assertEqual(self.call("cola/select",body(0,True))[0],202)
+            self.assertEqual(self.call("cola/select",body(0,True))[0],400)
+            api.assert_called_once_with("select","session",id="23",use_coupon=True)

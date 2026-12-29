@@ -130,6 +130,7 @@ class CatalogSearch:
                 self.inflight = None
 
     def statuses(self,active):
+        import dic_client
         result = []
         with self.lock:
             for site,label in names.items():
@@ -144,11 +145,13 @@ class CatalogSearch:
                 message = "未配置" if not enabled else f"{mode} · 搜索时验证"
                 if site=="dic" and not checked:
                     checked,error=True,None
-                    mode="fnOS 已登录"
-                if checked:
+                    message="fnOS 已登录"
+                elif checked:
                     message = error or f"{mode} · 最近查询成功"
-                result.append(dict(id=site,name=label,enabled=enabled,ok=checked and not error,
-                                   message=message))
+                row=dict(id=site,name=label,enabled=enabled,ok=checked and not error,message=message)
+                if site=="dic" and enabled:
+                    row["fl_tokens"]=dic_client.balance()
+                result.append(row)
         return result
 
 
@@ -251,9 +254,15 @@ class Catalog(BaseHTTPRequestHandler):
                 if not isinstance(payload,dict) or not isinstance(payload.get("selection_id"),str):
                     raise Invalid("选择信息无效，请重新搜索")
                 token=payload["selection_id"]
-                site,rid=picks.take(token,active)
+                coupon=payload.get("use_coupon",False)
+                if type(coupon) is not bool:
+                    raise Invalid("令牌选项无效")
+                site,rid=picks.take(token,active,coupon)
                 stage="读取站点任务"
-                data=approved_metainfo(site,rid,active[site])
+                if coupon:
+                    data=approved_metainfo(site,rid,active[site],use_coupon=True)
+                else:
+                    data=approved_metainfo(site,rid,active[site])
             stage="检查存储与下载服务"
             job=queue.submit(data)
         except ProviderFailure as exc:

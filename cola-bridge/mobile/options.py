@@ -66,10 +66,16 @@ def candidates(site, rows):
             seeders = min(1000000,number((r.get("status") or {}).get("seeders") if not dic else r.get("seeders")))
             if site in HOSTS and not valid_link(site,row.get("_enclosure")):
                 continue
+            coupon = {}
+            if dic:
+                coupon = dict(is_freeleech=r.get("free") is True,
+                              will_use_coupon=r.get("eligible") is True and r.get("free") is not True,
+                              coupon_note=r.get("coupon_note"))
             out.append(dict(site_id=site,site_name=names[site],
                             title=title,artist=artist,album=name,subtitle=subtitle,quality_badge=badge,
                             quality_score=quality,size_bytes=number(r.get("size")),seeders=seeders,
-                            _release=rid, _enclosure=row.get("_enclosure") if site in HOSTS else None))
+                            _release=rid, _enclosure=row.get("_enclosure") if site in HOSTS else None,
+                            **coupon))
     return out
 
 
@@ -86,10 +92,13 @@ class Picks:
             relevant = 2 if title == query else 1 if query in title else 0
             return (relevant, bool(r["_release"]), r["seeders"] > 0, r["quality_score"], min(100,r["seeders"]))
         results, seen = [], set()
+        by_site = {site: [] for site in names}
         with self.lock:
             for entry in sorted(body["results"],key=key,reverse=True):
                 row = dict(entry)
                 site = row["site_id"]
+                if site not in active or len(by_site[site]) >= 3:
+                    continue
                 release = row.pop("_release")
                 enclosure = row.pop("_enclosure",None)
                 ref = (site,release or row["title"])
@@ -100,20 +109,23 @@ class Picks:
                 if enabled and release:
                     token = secrets.token_urlsafe(24)
                     scope = hashlib.sha256(active[site].encode()).digest()
-                    self.items[token] = (self.now()+1800,site,enclosure or release,scope)
+                    can_redeem = site == "dic" and row.get("will_use_coupon") is True
+                    self.items[token] = (self.now()+1800,site,enclosure or release,scope,can_redeem)
                     row["selection_id"] = token
-                results.append(row)
-                if len(results) == 3:
-                    break
+                # One opaque selection per release, whichever tab the listener opens.
+                by_site[site].append(row)
+                if len(results) < 3:
+                    results.append(row)
             while len(self.items)>1024:
                 self.items.popitem(last=False)
-        return {**body,"results": results}
+        return {**body,"results": results,"site_results":by_site}
 
-    def take(self, token, active):
+    def take(self, token, active, use_coupon=False):
         with self.lock:
             pick = self.items.pop(token,None)
         check(pick and pick[0] >= self.now(), "选择已过期，请重新搜索")
-        _,site,rid,scope = pick
+        _,site,rid,scope,can_redeem = pick
+        check(not use_coupon or can_redeem, "此版本无法使用 DIC 令牌，请重新搜索")
         check(site in active and hashlib.sha256(active[site].encode()).digest()==scope, "站点授权已更改")
         return site,rid
 
@@ -198,8 +210,9 @@ def _read(client, req, site, stage, maximum, timeout, *, redirects=0, seen=()):
         raise ProviderFailure(site,stage,type(exc).__name__,"网络超时或连接中断，请稍后重新搜索") from None
 
 
-def approved_metainfo(site, rid, key):
+def approved_metainfo(site, rid, key, *, use_coupon=False):
     """Invoked only for the release the listener explicitly approved."""
+    check(type(use_coupon) is bool and (not use_coupon or site=="dic"),"此站点不支持 DIC 令牌")
     client = build_opener(ProxyHandler({}),NoRedirect())
     if site == "mteam":
         check(isinstance(rid,str) and re.fullmatch("[1-9][0-9]{0,19}",rid))
@@ -227,10 +240,17 @@ def approved_metainfo(site, rid, key):
         import dic_client
         check(isinstance(rid,str) and re.fullmatch("[1-9][0-9]{0,19}",rid))
         try:
+            if use_coupon:
+                return dic_client.request("select",key,id=rid,use_coupon=True)
             return dic_client.request("select",key,id=rid)
+        except dic_client.CouponUnavailable:
+            raise ProviderFailure(site,"免费令牌","unavailable",
+                                  "此版本的令牌不可用或已提交，请重新搜索，未转为普通下载") from None
         except SiteLoginRequired:
             raise ProviderFailure(site,"授权","signed-out","请在 fnOS 中重新登录") from None
         except (ValueError,OSError):
+            if use_coupon:
+                raise ProviderFailure(site,"免费令牌","unknown","请核对站点令牌记录和下载任务后再试") from None
             raise ProviderFailure(site,"读取任务文件","browser","请检查站点权限或重新搜索") from None
     else:
         raise Invalid("请在手机上登录该站点并选择已授权文件")

@@ -1,8 +1,8 @@
 # Cola Music mobile bridge
 
-This is the Python 3.12 service for the Android 0.4.12 and 0.4.13 test clients. It runs independently of the older bridge in the parent directory. The catalog and queue use the Python standard library. The optional DIC browser is a separate, isolated process.
+This is the Python 3.12 service for the Android 0.4.12 through 0.4.14 test clients. It runs independently of the older bridge in the parent directory. The catalog and queue use the Python standard library. The optional DIC browser is a separate, isolated process.
 
-The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns up to three ranked matches. Quality comes from provider metadata. The app separately reports the format observed during playback. The phone can collect choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
+The app searches its own library first. When the listener requests more sources, the server queries configured catalogs concurrently and returns the three best matches overall in `results` and up to three for each provider in `site_results`. Keys are `mteam`, `dic`, `1ptba` and `52pt`. Empty providers have an empty list. The app can change tabs without another upstream query. The overall and per-provider lists share the same selection ID for a given release. Quality comes from provider metadata. The app separately reports the format observed during playback. The phone can collect choices across searches. Each confirmed selection is submitted separately, using a short-lived opaque selection ID.
 
 ## Scope
 
@@ -24,7 +24,7 @@ Run the catalog with this directory on the module path and `python -B -c 'import
 | `/config/service.json` | Private settings with `bind`, `lan`, `enable`, `qbit_port`, `incoming`, `destination`, `alias` and optional `limit_bytes`. Paths use qBittorrent's namespace. |
 | `/config/digest` | SHA-256 hex digest of a high-entropy pairing key. |
 | `/config/catalog.json` | M-Team API key and 1PTBA / 52PT RSS passkeys. Old DIC passkey entries are ignored. |
-| `/dic` | Optional private directory shared read-only from the browser's `/ipc`. Contains only a socket and the current session generation marker. |
+| `/dic` | Optional private directory shared read-only from the browser's `/ipc`. Contains the socket, session generation marker and optional numeric freeleech balance. |
 | `/config/qbit.json` | Loopback WebUI credentials. Use owner-only permissions. |
 | `/state` | Persistent private job ledger. |
 | `/incoming` and `/music` | Read-only views of the incomplete and final directories. |
@@ -49,4 +49,12 @@ The [gateway service](fnos_viewer/gateway.py) accepts the [fnOS unified gateway]
 
 To build for a specific NAS, start with an empty private build directory. Copy this directory into a subdirectory called `source`. Run `fnpack create coladic -t docker`. Set the environment variables `COLA_HOME` to the existing catalog directory containing `dic-console`, `COLA_OWNER` to the owner's numeric UID, and `COLA_HTTPS` to the exact trusted fnOS HTTPS origin without a trailing slash. Run `bash source/fnos_viewer/package.sh`. Install `coladic/coladic.fpk` from App Center. The local `cola-dic-browser:1` image must already exist. The generated package contains machine-specific settings and should stay private.
 
-The session can expire or be revoked by the provider. Successful sign-in enables DIC in subsequent searches. Pending selections from a prior login must be searched again. Only a release ID returned by a recent authorized search may be selected. No freeleech vouchers are requested.
+The session can expire or be revoked by the provider. Successful sign-in enables DIC in subsequent searches. Pending selections from a prior login must be searched again. Only a release ID returned by a recent authorized search may be selected.
+
+### DIC freeleech tokens
+
+The availability signal comes from the site's `canUseToken` field. Free, personal-free and neutral releases do not offer a token. The optional status field `fl_tokens` is the sum of the numeric components displayed by the site. A missing count indicates that the current balance could not be confirmed.
+
+An eligible DIC release has `will_use_coupon` set to true. This lets the app show a confirmation option. Only a confirmed selection with the boolean `use_coupon` set to true asks for a token. Other sites reject this option. Legacy clients and selections with the option off keep their ordinary behavior. Search and status checks never redeem tokens.
+
+At confirmation the NAS browser checks the specific release's offer and balance again. It uses only the matching first-party action. A missing token offer, exhausted balance or uncertain response stops the request. There is no automatic downgrade or retry. A token can be charged by the site before the transfer client accepts a job. Check the site's token record and the app job list before trying again after an interruption.
