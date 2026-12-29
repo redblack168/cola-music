@@ -11,7 +11,7 @@ cp source/fnos_viewer/{gateway.py,index.html,style.css,viewer.js} coladic/app/
 cd coladic
 cat > manifest <<'EOF'
 appname               = coladic
-version               = 1.0.0
+version               = 1.0.1
 display_name          = Cola DIC 登录
 desc                  = 在飞牛网页中登录 DIC Music，供本机 Cola Music 使用。仅限机主。
 platform              = x86

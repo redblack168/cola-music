@@ -3,3 +3,9 @@ header,footer{display:flex;align-items:center;padding:12px 4%;gap:20px;backgroun
 strong{font-size:20px;color:#71ead1}footer{font-size:13px;justify-content:center}
 main{flex:1;min-height:0}section{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:min(90vw,510px);padding:32px;background:#172c36;border-radius:20px;box-shadow:0 12px 42px #01131e80}
 h1{font-size:24px;margin:0}p{color:#c1d5da;margin:12px 0 24px}button,a{font:inherit;border-radius:10px;padding:10px 24px;background:#71ead1;color:#072723;border:none;cursor:pointer;text-decoration:none}
+
+header{flex-wrap:wrap;gap:8px 16px}
+#paste{margin-left:auto;cursor:text;background:#71ead1;color:#062923;border-radius:9px;padding:7px 14px;min-width:160px;caret-color:transparent;font-weight:600}
+#paste:empty:before{content:"粘贴 · Ctrl + V"}
+#paste:focus{outline:3px solid white;outline-offset:2px}
+#hint{font-size:13px;max-width:min(470px,90vw)}
