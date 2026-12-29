@@ -119,6 +119,7 @@ import com.colamusic.core.ui.CoverArt
 import com.colamusic.core.ui.EmptyStateView
 import com.colamusic.core.ui.SectionHeader
 import com.colamusic.core.ui.SongRowSkeleton
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private const val OFFICIAL_MTEAM_URL = "https://kp.m-team.cc/"
@@ -163,7 +164,14 @@ fun SearchScreen(
     LaunchedEffect(lifecycleOwner, state.bridgeConfigured, state.hasActiveColaJobs) {
         if (!state.bridgeConfigured || !state.hasActiveColaJobs) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            vm.pollColaJobsWhileActive()
+            while (true) {
+                vm.pollColaJobsWhileActive()
+                val cur = vm.state.value
+                if (!cur.bridgeConfigured || !cur.hasActiveColaJobs) break
+                delay(SearchViewModel.JOB_POLL_RESUME_PAUSE_MS)
+                val afterPause = vm.state.value
+                if (!afterPause.bridgeConfigured || !afterPause.hasActiveColaJobs) break
+            }
         }
     }
 
