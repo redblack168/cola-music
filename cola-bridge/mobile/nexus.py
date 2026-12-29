@@ -124,7 +124,9 @@ def short_name(site):
 def uhd_key(value):
     """Accept a direct RSS key or extract it locally from a site-generated URL."""
     from catalog import SiteLoginRequired
-    if value.startswith("https://"):
+    # The site can generate HTTP links. Parse the key locally and never open
+    # the supplied URL. All outgoing requests use our fixed HTTPS origin.
+    if value.startswith(("https://","http://")):
         try:
             u=urlsplit(value)
             if (u.netloc not in ("uhddolby.com",host("uhd")) or u.fragment
@@ -148,7 +150,8 @@ def uhd_rows(term, value):
     from feeds import Enclosure, valid_link
     key=uhd_key(value)
     origin="https://"+host("uhd")
-    payload={"keyword":term,"page_number":0,"page_size":50,"visible":1}
+    # Global FLAC searches can be saturated by video releases with FLAC audio.
+    payload={"keyword":term,"categories":[408],"page_number":0,"page_size":50,"visible":1}
     req=Request(origin+"/api/v1/torrent/search",data=json.dumps(payload).encode(),
                 headers={"User-Agent":USER_AGENT,"Content-Type":"application/json","Accept":"application/json"})
     req.add_unredirected_header("X-API-Key",key)
@@ -172,7 +175,7 @@ def uhd_rows(term, value):
         title=clean(item.get("name"),key)
         desc=clean(item.get("small_descr"),key)
         text=title+" "+desc
-        if not title or re.search(r"\b(?:UHD|HEVC|AVC|BluRay|REMUX|MV|[0-9]{3,4}[pi]|x26[45]|MKV)\b|演唱会|视频",text,re.I):
+        if not title or re.search(r"\b(?:HEVC|AVC|BluRay|REMUX|MV|[0-9]{3,4}[pi]|x26[45]|MKV)\b|演唱会|视频",text,re.I):
             continue
         if not music_category("uhd",str(item.get("category")), "", text):
             continue
@@ -250,7 +253,7 @@ def api_rows(site, term, key):
 def music_category(site, ident, label, title):
     if site == "nhd":
         return ident == "108"
-    if site in ("1ptba", "52pt", "lunacd"):
+    if site in ("1ptba", "52pt", "lunacd", "uhd"):
         return ident == "408"
     if site == "pthive":
         return ident in {"410", "412", "414"}

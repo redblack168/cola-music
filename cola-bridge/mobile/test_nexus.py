@@ -125,19 +125,35 @@ class ProviderConfig(TestCase):
             resolve.assert_called_once_with(nexus.NHD_HOST,443,socket.AF_INET6,socket.SOCK_STREAM)
             sock.assert_not_called()
 
+    def test_uhd_generated_link_uses_full_credential_and_never_follows_it(self):
+        opaque="abcd1234x1700000000x99999x30x"+"a"*32
+        link="http://www.uhddolby.com/torrentrss.php?myrss=1&linktype=dl&uid=99999&passkey="+opaque
+        with patch("nexus.build_opener") as client:
+            client.return_value.open.return_value=io.BytesIO(b'{"status":0,"data":[]}')
+            self.assertEqual(catalog.lookup("uhd","test",link),[])
+            client.return_value.open.assert_called_once()
+            request=client.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url,"https://www.uhddolby.com/api/v1/torrent/search")
+            self.assertEqual(request.get_header("X-api-key"),opaque)
+            self.assertNotIn(opaque,request.data.decode())
+            self.assertNotIn("uid",request.data.decode())
+
     def test_uhd_key_url_and_metadata_isolation(self):
         link="https://www.uhddolby.com/torrentrss.php?passkey="+RSS+"&linktype=dl"
         self.assertEqual(nexus.uhd_key(link),RSS)
-        for bad in (link.replace("www.","www.invalid."),link.replace("https:","http:"),
+        self.assertEqual(nexus.uhd_key(link.replace("https:","http:")),RSS)
+        for bad in (link.replace("www.","www.invalid."),link.replace("https:","ftp:"),
                     link+"&passkey=other",link.replace("torrentrss","other")):
             with self.assertRaises(catalog.SiteLoginRequired):
                 nexus.uhd_key(bad)
-        row=dict(id=123,name="Test FLAC",seeders=5,downhash="synthetic-opaque-123",size=222)
-        data={"status":0,"data":{"data":[row,{**row,"name":"Film 1080p FLAC"}]}}
+        row=dict(id=123,category=408,name="Test FLAC",seeders=5,downhash="synthetic-opaque-123",size=222)
+        data={"status":0,"data":{"data":[row,{**row,"name":"Film 1080p FLAC"},{**row,"category":401}]}}
         with patch("nexus.build_opener") as api:
             api.return_value.open.return_value=io.BytesIO(json.dumps(data).encode())
             matches=catalog.lookup("uhd","Test",link)
             req=api.return_value.open.call_args.args[0]
+            self.assertEqual(json.loads(req.data)["categories"],[408])
+            self.assertEqual(req.full_url,"https://www.uhddolby.com/api/v1/torrent/search")
             self.assertEqual(req.get_header("X-api-key"),RSS)
             self.assertNotIn(RSS,req.full_url)
             self.assertEqual(len(matches),1)
