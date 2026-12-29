@@ -700,4 +700,25 @@ class BridgeModelsAndConfigTest {
         val redirRes = client.selectDownloadWithCoupon("sel-dic-redir") as Outcome.Failure
         assertFalse((redirRes.message ?: "").contains("secret-dic-key"))
     }
+
+    @Test
+    fun networkFailureAndHttpErrorFormattingAndCompletedJobStatesAreNormalized() {
+        assertTrue(BridgeClient.formatNetworkFailure(java.net.SocketTimeoutException("timed out"), null).contains("超时"))
+        assertTrue(BridgeClient.formatNetworkFailure(java.net.UnknownHostException("nas.local"), null).contains("解析"))
+        assertTrue(BridgeClient.formatNetworkFailure(java.net.ConnectException("refused"), null).contains("连接"))
+        assertTrue(BridgeClient.formatNetworkFailure(javax.net.ssl.SSLException("cert"), null).contains("HTTPS"))
+
+        assertTrue(BridgeClient.formatBridgeError(408, null).contains("超时"))
+        assertTrue(BridgeClient.formatBridgeError(409, null).contains("409"))
+        assertTrue(BridgeClient.formatBridgeError(410, null).contains("过期"))
+        assertTrue(BridgeClient.formatBridgeError(429, null).contains("频繁"))
+        assertTrue(BridgeClient.formatBridgeError(502, null).contains("异常"))
+
+        for (s in listOf("ready", "completed", "done", "finished", "seeding", "imported", "success", "succeeded", "READY")) {
+            val job = ColaJob(id = "j-$s", state = s, name = "Album")
+            assertTrue("Expected $s to be ready", job.isReady)
+            assertFalse("Expected $s not to be active", job.isActive)
+        }
+        assertTrue(ColaJob(id = "j-err", state = "failed", name = "Err").isError)
+    }
 }

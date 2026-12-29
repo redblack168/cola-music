@@ -463,7 +463,7 @@ class SearchViewModel @Inject constructor(
         _state.update { cur ->
             val next = cur.selectedQueue.map { item ->
                 if (item.selectionId == selectionId && item.canToggleCoupon) {
-                    item.copy(useCoupon = !item.useCoupon)
+                    item.copy(useCoupon = !item.useCoupon, lastError = null, failureKind = null)
                 } else {
                     item
                 }
@@ -482,8 +482,33 @@ class SearchViewModel @Inject constructor(
         }
     }
 
+    fun clearFailedSelections() {
+        _state.update { cur ->
+            val next = cur.selectedQueue.filter { it.lastError == null }
+            cur.copy(
+                selectedQueue = next,
+                confirmingSelectedQueue = if (next.isEmpty()) false else cur.confirmingSelectedQueue,
+                lastBatchSummary = null,
+            )
+        }
+    }
+
     fun clearSelectedQueue() {
-        _state.update { it.copy(selectedQueue = emptyList(), confirmingSelectedQueue = false) }
+        _state.update {
+            it.copy(
+                selectedQueue = emptyList(),
+                confirmingSelectedQueue = false,
+                lastBatchSummary = null,
+            )
+        }
+    }
+
+    /** Re-runs extended search for an expired selection so its `selection_id` refreshes in place. */
+    fun refreshExpiredSelection(item: SelectedPtItem) {
+        val targetQuery = item.searchQuery.trim().ifEmpty { item.title.trim() }
+        if (targetQuery.isEmpty()) return
+        _state.update { it.copy(confirmingSelectedQueue = false, query = targetQuery) }
+        searchPt()
     }
 
     /** Opens the single explicit Chinese confirmation dialog for the collected selection(s). */
@@ -528,7 +553,8 @@ class SearchViewModel @Inject constructor(
      *   (`{"selection_id":"...","use_coupon":true}`).
      * - All other items call [BridgeClient.selectDownload] (`{"selection_id":"..."}`).
      * - No retries and no silent regular fallback if a coupon/token fails.
-     * - Immediately removes each succeeded item so completed items are never repeated.
+     * - Immediately removes each succeeded item so completed items are never repeated, and
+     *   attaches structured per-item failure reasons/recovery hints onto any failed item.
      */
     fun confirmSubmitSelectedQueue() {
         val cur = _state.value
@@ -542,16 +568,23 @@ class SearchViewModel @Inject constructor(
                 it.copy(
                     confirmingSelectedQueue = false,
                     selectedSubmitBusy = true,
+                    submitProgress = BatchSubmitProgress(1, toSubmit.size, toSubmit.first().title),
                     fnosActionError = null,
                     lastBatchSummary = null,
                 )
             }
             val succeeded = mutableListOf<String>()
             val failures = mutableListOf<Pair<String, String>>()
+            var anyActiveOrErrorSubmitted = false
+            var anyImmediateReady = false
 
-            for (item in toSubmit) {
+            toSubmit.forEachIndexed { idx, item ->
+                _state.update { state ->
+                    state.copy(submitProgress = BatchSubmitProgress(idx + 1, toSubmit.size, item.title))
+                }
+                val usedCoupon = item.canToggleCoupon && item.useCoupon
                 val outcome = withContext(ioDispatcher) {
-                    if (item.canToggleCoupon && item.useCoupon) {
+                    if (usedCoupon) {
                         bridgeClient.selectDownloadWithCoupon(item.selectionId)
                     } else {
                         bridgeClient.selectDownload(item.selectionId)
@@ -561,29 +594,52 @@ class SearchViewModel @Inject constructor(
                     is Outcome.Success -> {
                         val job = outcome.value
                         succeeded.add(item.title)
+                        if (job.isReady) {
+                            anyImmediateReady = true
+                        } else {
+                            anyActiveOrErrorSubmitted = true
+                        }
                         _state.update { state ->
                             state.copy(
                                 selectedQueue = state.selectedQueue.filterNot { it.selectionId == item.selectionId },
                                 colaJobs = upsertColaJob(state.colaJobs, job),
+                                dismissedColaJobIds = state.dismissedColaJobIds - job.id,
                             )
                         }
                     }
                     is Outcome.Failure -> {
                         val reason = outcome.message ?: outcome.error.message ?: "提交失败"
+                        val kind = classifyDownloadFailure(reason, usedCoupon = usedCoupon)
                         failures.add(item.title to reason)
+                        _state.update { state ->
+                            state.copy(
+                                selectedQueue = state.selectedQueue.map { existing ->
+                                    if (existing.selectionId == item.selectionId) {
+                                        existing.copy(lastError = reason, failureKind = kind)
+                                    } else {
+                                        existing
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
 
             val summary = BatchSubmitSummary(succeededNames = succeeded, failures = failures)
-            val banner = if (succeeded.isNotEmpty()) {
-                buildBatchBanner(succeeded.size, failures.size, actionVerb = "提交")
-            } else null
+            val banner = when {
+                succeeded.isNotEmpty() && !anyActiveOrErrorSubmitted && anyImmediateReady && failures.isEmpty() ->
+                    "已就绪（共 ${succeeded.size} 项），可直接搜索播放"
+                succeeded.isNotEmpty() ->
+                    buildBatchBanner(succeeded.size, failures.size, actionVerb = "提交")
+                else -> null
+            }
             _state.update { state ->
                 state.copy(
                     selectedSubmitBusy = false,
+                    submitProgress = null,
                     lastBatchSummary = summary,
-                    colaTasksOpen = if (succeeded.isNotEmpty()) true else state.colaTasksOpen,
+                    colaTasksOpen = if (anyActiveOrErrorSubmitted) true else state.colaTasksOpen,
                     actionBanner = banner,
                     fnosActionError = null,
                 )
@@ -697,6 +753,7 @@ class SearchViewModel @Inject constructor(
             _state.update {
                 it.copy(
                     torrentImportBusy = true,
+                    submitProgress = BatchSubmitProgress(1, toImport.size, toImport.first().fileName),
                     fnosActionError = null,
                     lastBatchSummary = null,
                 )
@@ -704,17 +761,28 @@ class SearchViewModel @Inject constructor(
             val succeeded = mutableListOf<String>()
             val failures = mutableListOf<Pair<String, String>>()
             val remaining = toImport.toMutableList()
+            var anyActiveOrErrorSubmitted = false
+            var anyImmediateReady = false
 
-            for (file in toImport) {
+            toImport.forEachIndexed { idx, file ->
+                _state.update { state ->
+                    state.copy(submitProgress = BatchSubmitProgress(idx + 1, toImport.size, file.fileName))
+                }
                 when (val outcome = withContext(ioDispatcher) { bridgeClient.importTorrent(file.bytes) }) {
                     is Outcome.Success -> {
                         val job = outcome.value
                         succeeded.add(file.fileName)
                         remaining.remove(file)
+                        if (job.isReady) {
+                            anyImmediateReady = true
+                        } else {
+                            anyActiveOrErrorSubmitted = true
+                        }
                         _state.update { state ->
                             state.copy(
                                 pendingTorrentImports = remaining.toList(),
                                 colaJobs = upsertColaJob(state.colaJobs, job),
+                                dismissedColaJobIds = state.dismissedColaJobIds - job.id,
                             )
                         }
                     }
@@ -726,15 +794,20 @@ class SearchViewModel @Inject constructor(
             }
 
             val summary = BatchSubmitSummary(succeededNames = succeeded, failures = failures)
-            val banner = if (succeeded.isNotEmpty()) {
-                buildBatchBanner(succeeded.size, failures.size, actionVerb = "加入下载")
-            } else null
+            val banner = when {
+                succeeded.isNotEmpty() && !anyActiveOrErrorSubmitted && anyImmediateReady && failures.isEmpty() ->
+                    "已就绪（共 ${succeeded.size} 项），可直接搜索播放"
+                succeeded.isNotEmpty() ->
+                    buildBatchBanner(succeeded.size, failures.size, actionVerb = "加入下载")
+                else -> null
+            }
             _state.update { state ->
                 state.copy(
                     torrentImportBusy = false,
+                    submitProgress = null,
                     pendingTorrentImports = emptyList(),
                     lastBatchSummary = summary,
-                    colaTasksOpen = if (succeeded.isNotEmpty()) true else state.colaTasksOpen,
+                    colaTasksOpen = if (anyActiveOrErrorSubmitted) true else state.colaTasksOpen,
                     actionBanner = banner,
                     fnosActionError = null,
                 )
@@ -766,6 +839,29 @@ class SearchViewModel @Inject constructor(
         }
     }
 
+    /** Clears all failed download jobs from the task drawer in one tap. */
+    fun clearFailedColaJobs() {
+        _state.update { cur ->
+            val failedIds = cur.visibleColaJobs.filter { it.isError }.mapTo(HashSet()) { it.id }
+            if (failedIds.isEmpty()) return@update cur
+            val nextDismissed = cur.dismissedColaJobIds + failedIds
+            val remainingVisible = cur.colaJobs.filterNot { it.isReady || it.id in nextDismissed }
+            cur.copy(
+                dismissedColaJobIds = nextDismissed,
+                colaTasksOpen = if (remainingVisible.isEmpty()) false else cur.colaTasksOpen,
+            )
+        }
+    }
+
+    /** Re-searches extended sources using a failed job's title so the user can pick another release. */
+    fun retryFailedJobSearch(job: ColaJob) {
+        val target = job.name.trim()
+        if (target.isEmpty()) return
+        dismissColaJob(job.id)
+        _state.update { it.copy(query = target) }
+        searchPt()
+    }
+
     fun refreshColaJobs(silentNotSupported: Boolean = false) {
         if (!bridgeConfigStore.current().isConfigured) return
         viewModelScope.launch {
@@ -781,21 +877,24 @@ class SearchViewModel @Inject constructor(
                 val freshIds = fresh.mapTo(HashSet()) { it.id }
                 _state.update { cur ->
                     val prevActiveIds = cur.visibleColaJobs.filter { it.isActive }.mapTo(HashSet()) { it.id }
-                    val newlyCompleted = fresh.any { it.id in prevActiveIds && it.isReady }
+                    val newlyCompletedJobs = fresh.filter { it.id in prevActiveIds && it.isReady }
+                    val newlyCompleted = newlyCompletedJobs.isNotEmpty()
                     val keptDismissed = cur.dismissedColaJobIds.filterTo(HashSet()) { it in freshIds }
                     val nextVisible = fresh.filterNot { it.isReady || it.id in keptDismissed }
                     val shouldAutoClose = newlyCompleted && nextVisible.isEmpty()
+                    val completionBanner = when {
+                        !newlyCompleted -> cur.actionBanner
+                        newlyCompletedJobs.size == 1 && newlyCompletedJobs.first().name.isNotBlank() ->
+                            "「${newlyCompletedJobs.first().name}」已完成下载并加入曲库"
+                        else -> "已完成 ${newlyCompletedJobs.size} 项下载并加入曲库"
+                    }
                     cur.copy(
                         colaJobsLoading = false,
                         colaJobs = fresh,
                         dismissedColaJobIds = keptDismissed,
                         colaJobsError = null,
                         colaTasksOpen = if (shouldAutoClose) false else cur.colaTasksOpen,
-                        actionBanner = if (newlyCompleted && cur.actionBanner == null) {
-                            "下载已完成并加入曲库"
-                        } else {
-                            cur.actionBanner
-                        },
+                        actionBanner = if (cur.actionBanner == null) completionBanner else cur.actionBanner,
                     )
                 }
             }
@@ -816,17 +915,20 @@ class SearchViewModel @Inject constructor(
     }
 
     /**
-     * Bounded polling loop invoked ONLY by UI lifecycle-aware collector when the fnOS task panel
-     * is visible AND active jobs (`queued`, `downloading`, `indexing`) exist. Never autoplays.
+     * Bounded lifecycle-aware polling loop invoked while SearchScreen is STARTED and active jobs
+     * (`queued`, `downloading`, `indexing`) exist. Keeps polling at a slower cadence even when the
+     * task drawer is collapsed so the header badge clears automatically the moment a download finishes.
+     * Never autoplays.
      */
     suspend fun pollColaJobsWhileActive() {
         var cycles = 0
         while (cycles < MAX_JOB_POLL_CYCLES) {
             val cur = _state.value
-            if (!cur.bridgeConfigured || !cur.colaTasksOpen || !cur.hasActiveColaJobs) break
-            delay(JOB_POLL_INTERVAL_MS)
+            if (!cur.bridgeConfigured || !cur.hasActiveColaJobs) break
+            val interval = if (cur.colaTasksOpen) JOB_POLL_INTERVAL_MS else JOB_POLL_BACKGROUND_MS
+            delay(interval)
             val afterDelay = _state.value
-            if (!afterDelay.bridgeConfigured || !afterDelay.colaTasksOpen || !afterDelay.hasActiveColaJobs) break
+            if (!afterDelay.bridgeConfigured || !afterDelay.hasActiveColaJobs) break
             refreshColaJobsInternal(silentNotSupported = true)
             cycles++
         }
@@ -1181,11 +1283,54 @@ class SearchViewModel @Inject constructor(
         internal const val SITE_PT_RESULTS_LIMIT = 10
         internal const val MAX_TORRENT_BATCH = 10
         internal const val JOB_POLL_INTERVAL_MS = 4_000L
+        internal const val JOB_POLL_BACKGROUND_MS = 10_000L
         internal const val MAX_JOB_POLL_CYCLES = 45
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val INCOMPATIBLE_FORMAT_REGEX = Regex("\\b(dsd|dsf|dff|sacd|iso|ape|tak|dts)\\b", RegexOption.IGNORE_CASE)
         private val COMPATIBLE_LOSSLESS_REGEX = Regex("(flac|alac|wav|aiff|无损|lossless)", RegexOption.IGNORE_CASE)
         private val HIGH_BIT_DEPTH_REGEX = Regex("(24\\s*-?\\s*bit|32\\s*-?\\s*bit|hi-?res|96\\s*khz|192\\s*khz)", RegexOption.IGNORE_CASE)
+
+        internal fun isFormatIncompatible(c: PtTorrentCandidate): Boolean {
+            val text = "${c.qualityBadge} ${c.format} ${c.encoding} ${c.title} ${c.qualityTier}"
+            return INCOMPATIBLE_FORMAT_REGEX.containsMatchIn(text) ||
+                c.qualityTier.equals("dsd", ignoreCase = true)
+        }
+
+        internal fun classifyDownloadFailure(reason: String, usedCoupon: Boolean): DownloadFailureKind {
+            val lower = reason.lowercase()
+            return when {
+                usedCoupon && (
+                    lower.contains("令牌") ||
+                        lower.contains("优惠券") ||
+                        lower.contains("coupon") ||
+                        lower.contains("token") ||
+                        lower.contains("freeleech")
+                    ) -> DownloadFailureKind.COUPON_UNAVAILABLE
+                lower.contains("过期") ||
+                    lower.contains("expired") ||
+                    lower.contains("410") ||
+                    lower.contains("not found") ||
+                    lower.contains("无效选择") ||
+                    lower.contains("invalid selection") -> DownloadFailureKind.EXPIRED_SELECTION
+                lower.contains("认证") ||
+                    lower.contains("401") ||
+                    lower.contains("403") ||
+                    lower.contains("unauthorized") ||
+                    lower.contains("api key") -> DownloadFailureKind.AUTH_OR_CONFIG
+                lower.contains("已存在") ||
+                    lower.contains("重复") ||
+                    lower.contains("already") ||
+                    lower.contains("duplicate") -> DownloadFailureKind.DUPLICATE_OR_CONFLICT
+                lower.contains("超时") ||
+                    lower.contains("503") ||
+                    lower.contains("502") ||
+                    lower.contains("504") ||
+                    lower.contains("无法连接") ||
+                    lower.contains("暂不可用") ||
+                    lower.contains("timeout") -> DownloadFailureKind.SERVICE_UNAVAILABLE
+                else -> DownloadFailureKind.GENERIC
+            }
+        }
 
         /**
          * Selects the single best default preselection among selectable PT results (preferring top 3),
@@ -1210,10 +1355,8 @@ class SearchViewModel @Inject constructor(
         }
 
         private fun compatibilityScore(c: PtTorrentCandidate): Int {
+            if (isFormatIncompatible(c)) return 10
             val text = "${c.qualityBadge} ${c.format} ${c.encoding} ${c.title} ${c.qualityTier}"
-            val isIncompatible = INCOMPATIBLE_FORMAT_REGEX.containsMatchIn(text) ||
-                c.qualityTier.equals("dsd", ignoreCase = true)
-            if (isIncompatible) return 10
 
             val isHighBitDepth = HIGH_BIT_DEPTH_REGEX.containsMatchIn(text) ||
                 c.qualityTier.equals("hi_res", ignoreCase = true)
@@ -1254,7 +1397,8 @@ class SearchViewModel @Inject constructor(
                 val refreshed = freshByRelease[item.releaseKey]
                 val nextItem = if (refreshed != null) {
                     val rebuilt = refreshed.toSelectedItem(query.ifBlank { item.searchQuery })
-                    // Preserve user's explicit DIC coupon choice if the refreshed release is still eligible.
+                    // Preserve user's explicit DIC coupon choice if the refreshed release is still eligible;
+                    // clear any previous expired-token error because selection_id is now fresh.
                     if (rebuilt.canToggleCoupon) rebuilt.copy(useCoupon = item.useCoupon) else rebuilt
                 } else {
                     item
@@ -1316,6 +1460,21 @@ enum class SourceFilter(val siteId: String?, val label: String) {
         get() = this == ONE_PTBA || this == FIFTY_TWO_PT
 }
 
+enum class DownloadFailureKind {
+    EXPIRED_SELECTION,
+    COUPON_UNAVAILABLE,
+    AUTH_OR_CONFIG,
+    DUPLICATE_OR_CONFLICT,
+    SERVICE_UNAVAILABLE,
+    GENERIC,
+}
+
+data class BatchSubmitProgress(
+    val currentIndex: Int,
+    val totalCount: Int,
+    val currentTitle: String,
+)
+
 data class SelectedPtItem(
     val selectionId: String,
     val releaseKey: String,
@@ -1329,9 +1488,13 @@ data class SelectedPtItem(
     val couponEligible: Boolean = false,
     val useCoupon: Boolean = false,
     val couponNote: String? = null,
+    val formatIncompatible: Boolean = false,
+    val lastError: String? = null,
+    val failureKind: DownloadFailureKind? = null,
 ) {
     val isDic: Boolean get() = siteId.equals("dic", ignoreCase = true)
     val canToggleCoupon: Boolean get() = isDic && couponEligible && !isFreeleech
+    val hasFailed: Boolean get() = !lastError.isNullOrBlank()
 }
 
 typealias PendingTorrentFile = StagedTorrentFile
@@ -1380,6 +1543,7 @@ data class SearchState(
     val selectedQueue: List<SelectedPtItem> = emptyList(),
     val confirmingSelectedQueue: Boolean = false,
     val selectedSubmitBusy: Boolean = false,
+    val submitProgress: BatchSubmitProgress? = null,
     val lastBatchSummary: BatchSubmitSummary? = null,
     // Staged local .torrent file(s) from picker or Open/Share handoff awaiting explicit confirmation
     val pendingTorrentImports: List<PendingTorrentFile> = emptyList(),
@@ -1402,7 +1566,25 @@ data class SearchState(
 
     val hasActiveColaJobs: Boolean get() = visibleColaJobs.any { it.isActive }
     val activeColaJobCount: Int get() = visibleColaJobs.count { it.isActive }
+    val failedColaJobCount: Int get() = visibleColaJobs.count { it.isError }
     val readyColaJobCount: Int get() = colaJobs.count { it.isReady }
+
+    val failedSelectionCount: Int get() = selectedQueue.count { it.hasFailed }
+    val selectedTotalBytes: Long get() = selectedQueue.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+    val plannedDicCouponSpend: Int get() = selectedQueue.count { it.canToggleCoupon && it.useCoupon }
+    val isDicCouponOverBudget: Boolean
+        get() = dicFlTokens != null && plannedDicCouponSpend > dicFlTokens
+
+    fun isCandidateActiveInTasks(candidate: PtTorrentCandidate): Boolean {
+        val normTitle = candidate.title.trim()
+        if (normTitle.isEmpty()) return false
+        return visibleColaJobs.any { job ->
+            job.isActive && job.name.trim().equals(normTitle, ignoreCase = true)
+        }
+    }
+
+    fun isCandidateFormatIncompatible(candidate: PtTorrentCandidate): Boolean =
+        SearchViewModel.isFormatIncompatible(candidate)
 
     /** Candidates for the currently selected filter tab (global `results` or per-provider `site_results`). */
     val currentSourceCandidates: List<PtTorrentCandidate>
@@ -1515,6 +1697,7 @@ private fun PtTorrentCandidate.toSelectedItem(query: String): SelectedPtItem {
         couponEligible = eligible,
         useCoupon = eligible,
         couponNote = couponNote?.takeIf { it.isNotBlank() },
+        formatIncompatible = SearchViewModel.isFormatIncompatible(this),
     )
 }
 

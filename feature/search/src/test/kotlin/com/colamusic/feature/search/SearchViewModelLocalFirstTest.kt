@@ -1419,7 +1419,7 @@ class SearchViewModelLocalFirstTest {
         assertEquals(0, vm.state.value.activeColaJobCount)
         assertTrue(vm.state.value.visibleColaJobs.isEmpty())
         assertFalse(vm.state.value.colaTasksOpen)
-        assertEquals("下载已完成并加入曲库", vm.state.value.actionBanner)
+        assertTrue((vm.state.value.actionBanner ?: "").contains("M-Team Album FLAC"))
 
         // Error job can be dismissed manually
         vm.refreshColaJobs()
@@ -1427,6 +1427,123 @@ class SearchViewModelLocalFirstTest {
         assertEquals(listOf("j-err"), vm.state.value.visibleColaJobs.map { it.id })
         assertEquals(0, vm.state.value.activeColaJobCount)
         vm.dismissColaJob("j-err")
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+    }
+
+    @Test
+    fun failedSelectionsClassifyReasonSupportRefreshRecoveryOverBudgetCheckAndClearFailed() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.2",
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true, flTokens = 1),
+                ),
+            ),
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val mteamExpired = PtTorrentCandidate("mteam", "M-Team", "m1", "旧选择专辑 FLAC", qualityBadge = "FLAC", selectionId = "sel-exp-1", sizeBytes = 300_000_000L)
+        val mteamRefreshed = mteamExpired.copy(selectionId = "sel-exp-2")
+        val dic1 = PtTorrentCandidate("dic", "DIC Music", "d1", "DIC 专辑1", qualityBadge = "FLAC", selectionId = "sel-d1", willUseCoupon = true, sizeBytes = 400_000_000L)
+        val dic2 = PtTorrentCandidate("dic", "DIC Music", "d2", "DIC 专辑2 DSD", qualityBadge = "DSD64", qualityTier = "dsd", selectionId = "sel-d2", willUseCoupon = true, sizeBytes = 500_000_000L)
+
+        coEvery { bridgeClient.search("旧选择") } returnsMany listOf(
+            Outcome.Success(PtSearchResponse(query = "旧选择", results = listOf(mteamExpired, dic1, dic2))),
+            Outcome.Success(PtSearchResponse(query = "旧选择", results = listOf(mteamRefreshed, dic1, dic2))),
+        )
+        coEvery { bridgeClient.selectDownload("sel-exp-1") } returns Outcome.Failure(
+            java.io.IOException("410"),
+            "选项已过期，请重新搜索 (HTTP 410)",
+        )
+        coEvery { bridgeClient.selectDownloadWithCoupon("sel-d1") } returns Outcome.Failure(
+            java.io.IOException("409"),
+            "免费令牌不足",
+        )
+        coEvery { bridgeClient.selectDownloadWithCoupon("sel-d2") } returns Outcome.Success(
+            // Immediately ready on server -> should NOT open an empty active task panel!
+            ColaJob(id = "j-imm", state = "ready", name = "DIC 专辑2 DSD", progress = 1f),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        vm.updateQuery("旧选择")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        vm.togglePtSelection(dic1)
+        vm.togglePtSelection(dic2)
+
+        // Over-budget check: 2 DIC coupons planned vs 1 balance; DSD item flagged incompatible; total bytes summed
+        assertEquals(2, vm.state.value.plannedDicCouponSpend)
+        assertTrue(vm.state.value.isDicCouponOverBudget)
+        assertEquals(1_200_000_000L, vm.state.value.selectedTotalBytes)
+        assertTrue(vm.state.value.selectedQueue.first { it.selectionId == "sel-d2" }.formatIncompatible)
+
+        // Submit batch: sel-d2 succeeds immediately as ready, sel-exp-1 fails as EXPIRED_SELECTION, sel-d1 fails as COUPON_UNAVAILABLE
+        vm.requestConfirmSelectedQueue()
+        vm.confirmSubmitSelectedQueue()
+        advanceUntilIdle()
+
+        assertFalse(vm.state.value.colaTasksOpen) // Immediate-ready job does not pop open an empty drawer
+        assertEquals(2, vm.state.value.failedSelectionCount)
+        val expItem = vm.state.value.selectedQueue.first { it.selectionId == "sel-exp-1" }
+        val couponItem = vm.state.value.selectedQueue.first { it.selectionId == "sel-d1" }
+        assertEquals(DownloadFailureKind.EXPIRED_SELECTION, expItem.failureKind)
+        assertEquals(DownloadFailureKind.COUPON_UNAVAILABLE, couponItem.failureKind)
+
+        // Toggling coupon off clears the coupon error on sel-d1
+        vm.toggleSelectedItemCoupon("sel-d1")
+        assertNull(vm.state.value.selectedQueue.first { it.selectionId == "sel-d1" }.lastError)
+
+        // Refreshing expired selection re-runs search and replaces sel-exp-1 -> sel-exp-2 with cleared error
+        vm.refreshExpiredSelection(expItem)
+        advanceUntilIdle()
+        val refreshed = vm.state.value.selectedQueue.first { it.selectionId == "sel-exp-2" }
+        assertNull(refreshed.lastError)
+    }
+
+    @Test
+    fun collapsedTaskDrawerStillPollsActiveJobsUntilCompletedAndClearsBadge() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(BridgeStatusResponse(ok = true, version = "2.2", selectedDownload = true))
+
+        val activeJob = ColaJob(id = "j-bg", state = "downloading", name = "范特西 FLAC", progress = 0.8f)
+        val readyJob = ColaJob(id = "j-bg", state = "ready", name = "范特西 FLAC", progress = 1.0f)
+        val errJob = ColaJob(id = "j-bad", state = "error", name = "坏种任务", progress = 0f, detail = "下载超时")
+
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(activeJob, errJob)),
+            Outcome.Success(listOf(readyJob, errJob)),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        // Drawer is CLOSED, yet 1 active job + 1 failed job exist
+        assertFalse(vm.state.value.colaTasksOpen)
+        assertEquals(1, vm.state.value.activeColaJobCount)
+        assertEquals(1, vm.state.value.failedColaJobCount)
+
+        // Background poll runs while drawer is collapsed and clears the finished active job automatically!
+        vm.pollColaJobsWhileActive()
+        assertEquals(0, vm.state.value.activeColaJobCount)
+        assertEquals(listOf("j-bad"), vm.state.value.visibleColaJobs.map { it.id })
+        assertTrue((vm.state.value.actionBanner ?: "").contains("范特西 FLAC"))
+
+        // Clear all failed jobs in one tap
+        vm.clearFailedColaJobs()
+        assertEquals(0, vm.state.value.failedColaJobCount)
         assertTrue(vm.state.value.visibleColaJobs.isEmpty())
     }
 }

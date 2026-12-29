@@ -148,7 +148,10 @@ data class ColaJob(
             normalizedState == "completed" ||
             normalizedState == "done" ||
             normalizedState == "finished" ||
-            normalizedState == "seeding"
+            normalizedState == "seeding" ||
+            normalizedState == "imported" ||
+            normalizedState == "success" ||
+            normalizedState == "succeeded"
 
     val isError: Boolean
         get() = normalizedState == "error" || normalizedState == "failed"

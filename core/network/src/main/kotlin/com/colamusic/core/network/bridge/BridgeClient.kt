@@ -16,9 +16,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
+import javax.net.ssl.SSLException
 
 /**
  * HTTP client for the user's optional self-hosted fnOS Bridge service.
@@ -225,7 +229,7 @@ class BridgeClient @Inject constructor(
         val initialUrl = urlBuilder.build()
         val isWrite = method != "GET" && method != "HEAD"
 
-        outcome {
+        val res = outcome {
             executeWithRedirectPolicy(
                 originUrl = initialUrl,
                 apiKey = trimmedKey,
@@ -248,6 +252,10 @@ class BridgeClient @Inject constructor(
                 }
                 decode(raw)
             }
+        }
+        when (res) {
+            is Outcome.Success -> res
+            is Outcome.Failure -> Outcome.Failure(res.error, formatNetworkFailure(res.error, res.message))
         }
     }
 
@@ -323,6 +331,14 @@ class BridgeClient @Inject constructor(
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val ACCEPTED_WRITE_CODES = setOf(200, 202)
 
+        internal fun formatNetworkFailure(error: Throwable, existingMessage: String?): String = when (error) {
+            is SocketTimeoutException -> "请求超时，请检查网络连接后重试"
+            is UnknownHostException -> "无法解析服务地址，请检查网络或服务配置"
+            is ConnectException -> "无法连接到服务，请确认服务正在运行"
+            is SSLException -> "HTTPS 安全连接失败，请检查服务地址或证书"
+            else -> existingMessage?.takeIf { it.isNotBlank() } ?: error.message?.takeIf { it.isNotBlank() } ?: "网络请求失败"
+        }
+
         internal fun formatBridgeError(code: Int, detail: String?): String {
             val clean = detail?.trim()?.takeIf { it.isNotEmpty() }
             if (clean != null) {
@@ -339,7 +355,11 @@ class BridgeClient @Inject constructor(
             return when (code) {
                 401, 403 -> "连接认证失败 (HTTP $code)"
                 404, 405 -> "当前服务端版本暂不支持该接口 (HTTP $code)"
-                409, 410 -> "选项已过期，请重新搜索 (HTTP $code)"
+                408 -> "请求超时，请稍后重试 (HTTP 408)"
+                409 -> "选项冲突或令牌不可用 (HTTP 409)"
+                410 -> "选项已过期，请重新搜索 (HTTP 410)"
+                429 -> "请求过于频繁，请稍后重试 (HTTP 429)"
+                500, 502, 504 -> "服务端暂时异常，请稍后重试 (HTTP $code)"
                 503 -> "服务暂不可用 (HTTP 503)"
                 else -> "请求失败 (HTTP $code)"
             }
