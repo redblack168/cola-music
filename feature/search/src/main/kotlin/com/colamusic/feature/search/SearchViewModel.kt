@@ -346,10 +346,9 @@ class SearchViewModel @Inject constructor(
 
     /**
      * Explicit user-triggered extended search (one network call serves all configured providers).
-     * Preserves server rank; reconciles stale `selection_id` tokens across global and per-site
-     * results without duplicating, and preselects the best compatible lossless/high bit depth
-     * release from global results. Records history deliberately only if no history delete/clear
-     * occurred while in flight.
+     * Preserves server rank, reconciles stale `selection_id` tokens for existing manually selected
+     * items across global and per-site results without duplicating, and never auto-selects any
+     * release. Records history deliberately only if no history delete/clear occurred while in flight.
      */
     fun searchPt() {
         val q = _state.value.query.trim()
@@ -1137,13 +1136,16 @@ class SearchViewModel @Inject constructor(
 
     /**
      * Refreshes ONLY local Room/FTS and Navidrome remote library search for [raw] after a job
-     * transitions to `ready`. Preserves any open extended panel / banner / selection state,
-     * NEVER re-queries extended PT sources, NEVER selects a release, and NEVER records history.
+     * transitions to `ready`. Preserves `searchTokenGen` (unchanged query) so any in-flight
+     * extended `searchPt()` for the same query still delivers its results and clears `ptBusy`,
+     * while cancelling previous local/remote jobs and keeping subsequent query changes guarded.
+     * Preserves any open extended panel / banner / selection state, NEVER re-queries extended PT
+     * sources, NEVER selects a release, and NEVER records history.
      */
     private fun refreshLibrarySearchOnly(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
-        val token = searchTokenGen.incrementAndGet()
+        val token = searchTokenGen.get()
         localSearchJob?.cancel()
         remoteSearchJob?.cancel()
         val scopedFolder = repo.selectedMusicFolderId.value != null
@@ -1538,6 +1540,7 @@ class SearchViewModel @Inject constructor(
         internal const val JOB_POLL_INDEXING_MS = 2_500L
         internal const val JOB_POLL_INTERVAL_MS = 4_000L
         internal const val JOB_POLL_BACKGROUND_MS = 10_000L
+        internal const val JOB_POLL_RESUME_PAUSE_MS = 15_000L
         internal const val MAX_JOB_POLL_CYCLES = 60
         internal const val AUTO_INDEX_SCAN_DEBOUNCE_MS = 600L
         internal const val AUTO_INDEX_SCAN_BACKOFF_MS = 3_000L

@@ -33,6 +33,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -2208,5 +2209,118 @@ class SearchViewModelLocalFirstTest {
         vm.refreshColaJobs()
         advanceUntilIdle()
         coVerify(exactly = 3) { repo.triggerScan() }
+    }
+
+    @Test
+    fun inFlightPtSearchRetainsResultsAndClearsBusyWhenActiveJobBecomesReadyMidSearch() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.4", selectedDownload = true),
+        )
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = true, count = 24861, supported = true),
+        )
+
+        val newlyIndexedSong = Song(
+            id = "s-ready-1",
+            title = "晴天",
+            album = "叶惠美",
+            albumId = "alb-ready-1",
+            artist = "周杰伦",
+            artistId = "art-1",
+            duration = 269,
+            bitRate = 1050,
+            suffix = "flac",
+        )
+        val newQuerySong = Song(
+            id = "s-next-1",
+            title = "夜曲",
+            album = "十一月的萧邦",
+            albumId = "alb-next-1",
+            artist = "周杰伦",
+            artistId = "art-1",
+            duration = 226,
+            bitRate = 980,
+            suffix = "flac",
+        )
+        val ptDeferred = CompletableDeferred<Outcome<PtSearchResponse>>()
+        coEvery { bridgeClient.search("晴天", any()) } coAnswers { ptDeferred.await() }
+        coEvery { repo.search("晴天") } returnsMany listOf(
+            Outcome.Success(SearchResult.Empty), // initial search
+            Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(newlyIndexedSong))), // refreshed on ready
+        )
+        coEvery { repo.search("夜曲") } returns Outcome.Success(
+            SearchResult(emptyList(), emptyList(), listOf(newQuerySong)),
+        )
+
+        val indexingJob = ColaJob(id = "j-mid", state = "indexing", name = "叶惠美 FLAC", progress = 1f)
+        val readyJob = ColaJob(
+            id = "j-mid",
+            state = "ready",
+            name = "叶惠美 FLAC",
+            progress = 1f,
+            tracks = listOf(ColaTrackRef(id = "s-ready-1", title = "晴天", artist = "周杰伦")),
+        )
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(indexingJob)),
+            Outcome.Success(listOf(readyJob)),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.hasIndexingColaJobs)
+
+        // Start extended PT search while job is indexing (remains in-flight via ptDeferred)
+        vm.searchPt()
+        runCurrent()
+        assertTrue(vm.state.value.ptBusy)
+        assertTrue(vm.state.value.ptPanelOpen)
+
+        // Active job transitions to ready mid-search -> triggers library-only refresh for same query
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        assertFalse(vm.state.value.hasActiveColaJobs)
+        assertEquals(listOf("s-ready-1"), vm.state.value.rankedSongs.map { it.best.id })
+        // PT search is still in-flight (not cancelled or reset)
+        assertTrue(vm.state.value.ptBusy)
+
+        // Now the deferred PT search resolves!
+        val mtCandidate = PtTorrentCandidate(
+            siteId = "mteam",
+            siteName = "M-Team",
+            torrentId = "mt-sunny",
+            title = "叶惠美 24bit FLAC",
+            qualityBadge = "24bit FLAC",
+            selectionId = "sel-mt-sunny",
+        )
+        ptDeferred.complete(
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "晴天",
+                    results = listOf(mtCandidate),
+                    siteResults = mapOf("mteam" to listOf(mtCandidate)),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        // No duplicate server requests; PT search delivered its results and cleared ptBusy; zero auto-selection
+        coVerify(exactly = 1) { bridgeClient.search("晴天", any()) }
+        assertFalse(vm.state.value.ptBusy)
+        assertTrue(vm.state.value.ptSearched)
+        assertEquals(listOf("mt-sunny"), vm.state.value.ptResults.map { it.torrentId })
+        assertEquals(listOf("mt-sunny"), vm.state.value.ptSiteResults["mteam"]?.map { it.torrentId })
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+
+        // Subsequent query change still bumps searchTokenGen and cleanly replaces results
+        vm.updateQuery("夜曲")
+        advanceUntilIdle()
+        assertEquals(listOf("s-next-1"), vm.state.value.rankedSongs.map { it.best.id })
+        assertTrue(vm.state.value.ptResults.isEmpty())
+        assertFalse(vm.state.value.ptBusy)
     }
 }
