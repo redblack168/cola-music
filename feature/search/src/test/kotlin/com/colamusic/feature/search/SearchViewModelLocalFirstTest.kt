@@ -27,11 +27,13 @@ import java.io.ByteArrayInputStream
 import com.colamusic.core.player.PlayerController
 import com.colamusic.core.player.StreamPolicy
 import io.mockk.Called
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -39,6 +41,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -652,7 +655,7 @@ class SearchViewModelLocalFirstTest {
     }
 
     @Test
-    fun topThreePreservesServerRankAndPreselectsBestCompatibleLosslessWithoutAutoSubmitting() = runTest(testDispatcher) {
+    fun topTenPreservesServerRankWithZeroAutoSelectionAndNeverAutoSubmits() = runTest(testDispatcher) {
         val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
         every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
         every { bridgeConfigStore.current() } returns enabledCfg
@@ -662,8 +665,8 @@ class SearchViewModelLocalFirstTest {
         coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(emptyList())
         coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
 
-        // Server order: [DSD64, 24bit FLAC, 16bit FLAC, 320 MP3] -> display MUST preserve exact server order,
-        // visible defaults to top 3, and preselection chooses compatible 24bit FLAC (sel-2) over DSD64!
+        // Server order: [DSD64, 24bit FLAC, 16bit FLAC, 320 MP3] -> display preserves exact server order,
+        // ALL shows up to 10 by default (so all 4 visible, 0 hidden), and ZERO auto-selection occurs!
         val results = listOf(
             PtTorrentCandidate("mteam", "M-Team", "t1", "Album DSD64", qualityBadge = "DSD64", qualityTier = "dsd", selectionId = "sel-1"),
             PtTorrentCandidate("mteam", "M-Team", "t2", "Album 24bit FLAC", qualityBadge = "24bit FLAC", qualityTier = "hi_res", sizeBytes = 800_000_000, selectionId = "sel-2"),
@@ -678,11 +681,10 @@ class SearchViewModelLocalFirstTest {
         vm.searchPt()
         advanceUntilIdle()
 
-        // Preserves server rank, top 3 visible by default, 1 hidden
-        assertEquals(listOf("t1", "t2", "t3"), vm.state.value.visiblePtResults.map { it.torrentId })
-        assertEquals(1, vm.state.value.hiddenPtResultCount)
-        // Best compatible lossless/high bit depth preselected, NEVER auto-submitted
-        assertEquals(listOf("sel-2"), vm.state.value.selectedQueue.map { it.selectionId })
+        assertEquals(listOf("t1", "t2", "t3", "t4"), vm.state.value.visiblePtResults.map { it.torrentId })
+        assertEquals(0, vm.state.value.hiddenPtResultCount)
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        assertNull(vm.state.value.pendingSingleDownload)
         coVerify(exactly = 0) { bridgeClient.selectDownload(any()) }
     }
 
@@ -724,6 +726,7 @@ class SearchViewModelLocalFirstTest {
         vm.requestSingleSelectDownload(candidateWithSel)
         assertTrue(vm.state.value.selectedQueue.isEmpty())
         assertFalse(vm.state.value.confirmingSelectedQueue)
+        assertNull(vm.state.value.pendingSingleDownload)
 
         // Now upgrade Bridge to selected_download=true, still must reject item without selection_id
         coEvery { bridgeClient.status() } returns Outcome.Success(
@@ -734,6 +737,7 @@ class SearchViewModelLocalFirstTest {
         vm.togglePtSelection(candidateWithoutSel)
         vm.requestSingleSelectDownload(candidateWithoutSel)
         assertTrue(vm.state.value.selectedQueue.isEmpty())
+        assertNull(vm.state.value.pendingSingleDownload)
         coVerify(exactly = 0) { bridgeClient.selectDownload(any()) }
     }
 
@@ -766,17 +770,19 @@ class SearchViewModelLocalFirstTest {
         vm.refreshBridgeCapabilitiesAndJobs()
         advanceUntilIdle()
 
-        // Search A -> sel-A1 preselected; also manually add sel-A2, then remove sel-A2
+        // Search A -> nothing auto-selected; user manually checks sel-A1 & sel-A2, then removes sel-A2
         vm.updateQuery("A")
         advanceUntilIdle()
         vm.searchPt()
         advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        vm.togglePtSelection(a1)
         vm.togglePtSelection(a2)
         assertEquals(listOf("sel-A1", "sel-A2"), vm.state.value.selectedQueue.map { it.selectionId })
         vm.removeSelectedItem("sel-A2")
         assertEquals(listOf("sel-A1"), vm.state.value.selectedQueue.map { it.selectionId })
 
-        // Clear query and search B -> sel-A1 persists and sel-B1 is collected too
+        // Clear query and search B -> sel-A1 persists; sel-B1 is NOT auto-selected until user checks it
         vm.updateQuery("")
         runCurrent()
         assertEquals(listOf("sel-A1"), vm.state.value.selectedQueue.map { it.selectionId })
@@ -784,6 +790,8 @@ class SearchViewModelLocalFirstTest {
         advanceUntilIdle()
         vm.searchPt()
         advanceUntilIdle()
+        assertEquals(listOf("sel-A1"), vm.state.value.selectedQueue.map { it.selectionId })
+        vm.togglePtSelection(b1)
         assertEquals(listOf("sel-A1", "sel-B1"), vm.state.value.selectedQueue.map { it.selectionId })
 
         // ONE confirmation submits sequentially; sel-A1 succeeds (removed immediately), sel-B1 fails (kept)
@@ -968,15 +976,19 @@ class SearchViewModelLocalFirstTest {
         assertTrue(vm.state.value.bridgeDicPhoneOnly)
         assertFalse(vm.state.value.bridgeDicAuthFailed)
 
-        // Search 1 + Search 2 collect 2 items
+        // Search 1 + Search 2 -> nothing auto-selected; user explicitly checks both items
         vm.updateQuery("叶惠美")
         advanceUntilIdle()
         vm.searchPt()
         advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        vm.togglePtSelection(firstReleaseOldToken)
         vm.updateQuery("范特西")
         advanceUntilIdle()
         vm.searchPt()
         advanceUntilIdle()
+        assertEquals(listOf("sel-old-1"), vm.state.value.selectedQueue.map { it.selectionId })
+        vm.togglePtSelection(otherSiteRelease)
         assertEquals(listOf("sel-old-1", "sel-1ptba-2"), vm.state.value.selectedQueue.map { it.selectionId })
 
         // Service restarts -> user re-searches "叶惠美" -> stale token sel-old-1 MUST be replaced in-place by sel-new-99 without duplicate!
@@ -1086,18 +1098,17 @@ class SearchViewModelLocalFirstTest {
         vm.searchPt()
         advanceUntilIdle()
 
-        // Default ALL tab shows global top 3 and preselects best compatible release once
+        // Default ALL tab shows results and NEVER auto-selects anything
         assertEquals(SourceFilter.ALL, vm.state.value.selectedSourceFilter)
         assertEquals(listOf("sel-m1", "sel-d1", "sel-m2"), vm.state.value.visiblePtResults.map { it.selectionId })
-        assertEquals(listOf("sel-m1"), vm.state.value.selectedQueue.map { it.selectionId })
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
         // DIC is enabled & ok on NAS -> phone manual links stay hidden!
         assertFalse(vm.state.value.isDicManualFallbackNeeded)
 
-        // Switching to 1PTBA surfaces its own hit even though it wasn't in global top 3,
-        // makes ZERO extra network calls, and NEVER auto-queues it.
+        // Switching to 1PTBA surfaces its own hit, makes ZERO extra network calls, and NEVER auto-queues anything.
         vm.selectSourceFilter(SourceFilter.ONE_PTBA)
         assertEquals(listOf("sel-p1"), vm.state.value.visiblePtResults.map { it.selectionId })
-        assertEquals(listOf("sel-m1"), vm.state.value.selectedQueue.map { it.selectionId })
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
 
         // Switching to DIC shows DIC's own hits
         vm.selectSourceFilter(SourceFilter.DIC)
@@ -1202,7 +1213,9 @@ class SearchViewModelLocalFirstTest {
         vm.searchPt()
         advanceUntilIdle()
 
-        // mteamItem was auto-preselected; manually add dicEligible and dicFree
+        // Zero auto-selection; user explicitly checks mteamItem, dicEligible, and dicFree
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        vm.togglePtSelection(mteamItem)
         vm.togglePtSelection(dicEligible)
         vm.togglePtSelection(dicFree)
 
@@ -1351,7 +1364,7 @@ class SearchViewModelLocalFirstTest {
         coEvery { bridgeClient.search("七里香") } returns Outcome.Success(
             PtSearchResponse(
                 query = "七里香",
-                results = mteamTwelve.take(5),
+                results = mteamTwelve,
                 siteResults = mapOf(
                     "mteam" to mteamTwelve,
                     "dic" to dicTwelve,
@@ -1367,9 +1380,10 @@ class SearchViewModelLocalFirstTest {
         vm.searchPt()
         advanceUntilIdle()
 
-        // Global ALL defaults to top 3
-        assertEquals(3, vm.state.value.visiblePtResults.size)
+        // Global ALL defaults to top 10 directly (with 2 hidden from 12) and ZERO auto-selection
+        assertEquals(10, vm.state.value.visiblePtResults.size)
         assertEquals(2, vm.state.value.hiddenPtResultCount)
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
 
         // Switching to M-Team shows top 10 directly
         vm.selectSourceFilter(SourceFilter.MTEAM)
@@ -1478,6 +1492,8 @@ class SearchViewModelLocalFirstTest {
         advanceUntilIdle()
         vm.searchPt()
         advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        vm.togglePtSelection(mteamExpired)
         vm.togglePtSelection(dic1)
         vm.togglePtSelection(dic2)
 
@@ -1635,41 +1651,41 @@ class SearchViewModelLocalFirstTest {
         assertEquals(listOf(null, "mteam", "dic", "1ptba", "52pt", "lunacd"), filters.map { it.siteId })
         val lunaFilter = filters.last()
         assertEquals("LunaCD", lunaFilter.label)
-        assertFalse(lunaFilter.isRecentListingOnly)
+        assertFalse(vm.state.value.isSiteRecentOnly(lunaFilter))
         assertFalse(lunaFilter.isDic)
-        assertTrue(filters.first { it.siteId == "1ptba" }.isRecentListingOnly)
-        assertTrue(filters.first { it.siteId == "52pt" }.isRecentListingOnly)
+        assertTrue(vm.state.value.isSiteRecentOnly(filters.first { it.siteId == "1ptba" }))
+        assertTrue(vm.state.value.isSiteRecentOnly(filters.first { it.siteId == "52pt" }))
 
-        // Search 1: empty lunacd array still keeps LunaCD tab visible and empty
+        // Search 1: empty lunacd array still keeps LunaCD tab visible and empty; zero auto-selection
         vm.updateQuery("夜曲")
         advanceUntilIdle()
         vm.searchPt()
         advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
         vm.selectSourceFilter(lunaFilter)
         assertTrue(vm.state.value.visiblePtResults.isEmpty())
         assertFalse(vm.state.value.isDicManualFallbackNeeded)
         coVerify(exactly = 1) { bridgeClient.search("夜曲") } // switching tab never triggers network
 
-        // Search 2: LunaCD shows full top 10 (with 2 hidden) and never auto-queues another release
+        // Search 2: LunaCD shows full top 10 (with 2 hidden) and STILL never auto-selects anything
         vm.searchPt()
         advanceUntilIdle()
         assertEquals(10, vm.state.value.visiblePtResults.size)
         assertEquals(2, vm.state.value.hiddenPtResultCount)
-        assertEquals(listOf("sel-m1"), vm.state.value.selectedQueue.map { it.selectionId })
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
 
-        // Select LunaCD #1 -> coupon MUST stay disabled even though willUseCoupon=true
+        // Manually select LunaCD #1 -> coupon MUST stay disabled even though willUseCoupon=true
         vm.togglePtSelection(lunaTwelve.first())
         val selectedLuna = vm.state.value.selectedQueue.first { it.selectionId == "sel-luna-1" }
         assertFalse(selectedLuna.canToggleCoupon)
         assertFalse(selectedLuna.useCoupon)
 
-        // Search 3: stale selection_id refreshes sel-luna-1 -> sel-luna-1-fresh in place
+        // Search 3: stale selection_id refreshes ONLY user's checked sel-luna-1 -> sel-luna-1-fresh in place
         vm.searchPt()
         advanceUntilIdle()
-        assertEquals(listOf("sel-m1", "sel-luna-1-fresh"), vm.state.value.selectedQueue.map { it.selectionId })
+        assertEquals(listOf("sel-luna-1-fresh"), vm.state.value.selectedQueue.map { it.selectionId })
 
         // Submit -> LunaCD uses normal selectDownload (NEVER selectDownloadWithCoupon)
-        vm.removeSelectedItem("sel-m1")
         vm.requestConfirmSelectedQueue()
         vm.confirmSubmitSelectedQueue()
         advanceUntilIdle()
@@ -1755,5 +1771,556 @@ class SearchViewModelLocalFirstTest {
         advanceUntilIdle()
         assertEquals(listOf(null, "mteam"), vm.state.value.availableSourceFilters.map { it.siteId })
         assertEquals(SourceFilter.ALL, vm.state.value.selectedSourceFilter)
+    }
+
+    @Test
+    fun zeroAutoSelectionAcrossEmptySearchRetryTabSwitchesAndRefreshAfterManualDeselect() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.4",
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true),
+                ),
+            ),
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val hit1 = PtTorrentCandidate("mteam", "M-Team", "m-1", "稻香 24bit FLAC", qualityBadge = "24bit FLAC", selectionId = "sel-1")
+        val hit2 = PtTorrentCandidate("dic", "DIC Music", "d-1", "稻香 DIC FLAC", qualityBadge = "FLAC", selectionId = "sel-2")
+
+        coEvery { bridgeClient.search("稻香") } returnsMany listOf(
+            Outcome.Success(PtSearchResponse(query = "稻香", results = emptyList(), siteResults = mapOf("mteam" to emptyList(), "dic" to emptyList()))),
+            Outcome.Success(PtSearchResponse(query = "稻香", results = listOf(hit1, hit2), siteResults = mapOf("mteam" to listOf(hit1), "dic" to listOf(hit2)))),
+            Outcome.Success(PtSearchResponse(query = "稻香", results = listOf(hit1.copy(selectionId = "sel-1b"), hit2), siteResults = mapOf("mteam" to listOf(hit1.copy(selectionId = "sel-1b")), "dic" to listOf(hit2)))),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs(includeJobs = false)
+        advanceUntilIdle()
+
+        // 1. Empty initial search -> zero selections
+        vm.updateQuery("稻香")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+
+        // 2. Retry returns hits -> STILL zero selections across tab switches
+        vm.searchPt()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        vm.selectSourceFilter(SourceFilter.MTEAM)
+        vm.selectSourceFilter(SourceFilter.DIC)
+        vm.selectSourceFilter(SourceFilter.ALL)
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+
+        // 3. User manually checks hit1, then deselects hit1, then refreshes -> hit1 MUST STAY deselected!
+        vm.togglePtSelection(hit1)
+        assertEquals(listOf("sel-1"), vm.state.value.selectedQueue.map { it.selectionId })
+        vm.togglePtSelection(hit1)
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+
+        vm.searchPt()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+    }
+
+    @Test
+    fun singleItemDirectDownloadIsIsolatedFromUnrelatedCheckedItemsAndRespectsConfirmation() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.4",
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("dic", "DIC Music", enabled = true, ok = true, flTokens = 3),
+                ),
+            ),
+        )
+        coEvery { repo.search(any()) } returns Outcome.Success(SearchResult.Empty)
+
+        val queuedItem = PtTorrentCandidate("mteam", "M-Team", "m-9", "已勾选专辑 FLAC", qualityBadge = "FLAC", selectionId = "sel-queued-1")
+        val directDicItem = PtTorrentCandidate(
+            siteId = "dic",
+            siteName = "DIC Music",
+            torrentId = "d-9",
+            title = "单点直下专辑 FLAC",
+            qualityBadge = "FLAC",
+            selectionId = "sel-direct-dic",
+            willUseCoupon = true,
+        )
+        coEvery { bridgeClient.search("测试") } returns Outcome.Success(
+            PtSearchResponse(query = "测试", results = listOf(queuedItem, directDicItem)),
+        )
+        coEvery { bridgeClient.selectDownloadWithCoupon("sel-direct-dic") } returns Outcome.Success(
+            ColaJob("j-direct", "queued", "单点直下专辑 FLAC", 0f),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs(includeJobs = false)
+        advanceUntilIdle()
+
+        vm.updateQuery("测试")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+
+        // User manually checks queuedItem in multi-select queue
+        vm.togglePtSelection(queuedItem)
+        assertEquals(listOf("sel-queued-1"), vm.state.value.selectedQueue.map { it.selectionId })
+
+        // User taps per-row single download on directDicItem -> opens isolated single confirmation
+        vm.requestSingleSelectDownload(directDicItem)
+        assertEquals("sel-direct-dic", vm.state.value.pendingSingleDownload?.selectionId)
+        assertFalse(vm.state.value.confirmingSelectedQueue)
+        // Unrelated selectedQueue MUST NOT be polluted or merged!
+        assertEquals(listOf("sel-queued-1"), vm.state.value.selectedQueue.map { it.selectionId })
+        coVerify(exactly = 0) { bridgeClient.selectDownload(any()) }
+        coVerify(exactly = 0) { bridgeClient.selectDownloadWithCoupon(any()) }
+
+        // Confirming single download submits ONLY directDicItem; queuedItem is NOT submitted and stays checked!
+        vm.confirmSingleDownload()
+        advanceUntilIdle()
+        assertNull(vm.state.value.pendingSingleDownload)
+        coVerify(exactly = 1) { bridgeClient.selectDownloadWithCoupon("sel-direct-dic") }
+        coVerify(exactly = 0) { bridgeClient.selectDownload("sel-queued-1") }
+        assertEquals(listOf("sel-queued-1"), vm.state.value.selectedQueue.map { it.selectionId })
+    }
+
+    @Test
+    fun ptHiveLunaCdAndServerRecentOnlyFlagMatchActiveTabCorrectly() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(
+                ok = true,
+                version = "2.4",
+                selectedDownload = true,
+                sites = listOf(
+                    BridgeSiteStatus("mteam", "M-Team", enabled = true, ok = true),
+                    BridgeSiteStatus("1ptba", "1PTBA", enabled = true, ok = true, recentOnly = null), // fallback true
+                    BridgeSiteStatus("52pt", "52PT", enabled = true, ok = true, recentOnly = false), // server override false
+                    BridgeSiteStatus("pthive", " ", enabled = true, ok = true, recentOnly = null), // fallback name PTHive & fallback true
+                    BridgeSiteStatus("lunacd", "LunaCD", enabled = true, ok = true, recentOnly = null), // fallback false
+                    BridgeSiteStatus("newfeed", "NewFeed", enabled = true, ok = true, recentOnly = true), // server recent_only=true
+                ),
+            ),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs(includeJobs = false)
+        advanceUntilIdle()
+
+        val filters = vm.state.value.availableSourceFilters
+        assertEquals(listOf(null, "mteam", "1ptba", "52pt", "pthive", "lunacd", "newfeed"), filters.map { it.siteId })
+        val pthive = filters.first { it.siteId == "pthive" }
+        val lunacd = filters.first { it.siteId == "lunacd" }
+        val newfeed = filters.first { it.siteId == "newfeed" }
+        assertEquals("PTHive", pthive.label)
+        assertEquals("LunaCD", lunacd.label)
+
+        // Verify per-tab recent_only logic: ALL=false, mteam=false, 1ptba=true (fallback),
+        // 52pt=false (server override), pthive=true (fallback), lunacd=false, newfeed=true (server flag)
+        assertFalse(vm.state.value.isSiteRecentOnly(SourceFilter.ALL))
+        assertFalse(vm.state.value.isSiteRecentOnly(SourceFilter.MTEAM))
+        assertTrue(vm.state.value.isSiteRecentOnly(SourceFilter.ONE_PTBA))
+        assertFalse(vm.state.value.isSiteRecentOnly(SourceFilter.FIFTY_TWO_PT))
+        assertTrue(vm.state.value.isSiteRecentOnly(pthive))
+        assertFalse(vm.state.value.isSiteRecentOnly(lunacd))
+        assertTrue(vm.state.value.isSiteRecentOnly(newfeed))
+    }
+
+    @Test
+    fun indexingJobsAutoTriggerCoalescedIncrementalScanOncePerPendingSetAndNeverDuplicateSameJob() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = true, count = 24860, supported = true),
+        )
+
+        val j1 = ColaJob(id = "j-idx-1", state = "indexing", name = "专辑一", progress = 1f)
+        val j2 = ColaJob(id = "j-idx-2", state = "indexing", name = "专辑二", progress = 1f)
+        val j3 = ColaJob(id = "j-idx-3", state = "indexing", name = "专辑三", progress = 1f)
+
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(j1)),
+            Outcome.Success(listOf(j1, j2)), // arrives within debounce window -> coalesced with j1
+            Outcome.Success(listOf(j1, j2)), // repeat poll for same pending set -> no duplicate scan
+            Outcome.Success(listOf(j1, j2, j3)), // new pending job arrives after batch 1 -> 1 more scan
+        )
+
+        val vm = createVm()
+        // First job enters indexing
+        vm.refreshColaJobs()
+        advanceTimeBy(200L)
+        runCurrent()
+        // Second job enters indexing before debounce expires -> coalesced into single scan
+        vm.refreshColaJobs()
+        advanceTimeBy(SearchViewModel.AUTO_INDEX_SCAN_DEBOUNCE_MS + 100L)
+        runCurrent()
+
+        coVerify(exactly = 1) { repo.triggerScan() }
+        verify(exactly = 1) { syncTrigger.syncNow(replaceExisting = false) }
+
+        // Repeat poll with same [j1, j2] indexing must NOT trigger duplicate scan
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { repo.triggerScan() }
+
+        // A newly indexing job j3 triggers one additional coalesced incremental scan
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        coVerify(exactly = 2) { repo.triggerScan() }
+        verify(exactly = 2) { syncTrigger.syncNow(replaceExisting = false) }
+    }
+
+    @Test
+    fun alreadyIndexingOnOpenAutoScansPollsAtFastCadenceAndRefreshesLibraryOnReadyWithoutPtRequeryOrSelection() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.4", selectedDownload = true),
+        )
+        coEvery { bridgeClient.search("青色", any()) } returns Outcome.Success(
+            PtSearchResponse(
+                query = "青色",
+                results = listOf(
+                    PtTorrentCandidate(
+                        siteId = "mteam",
+                        siteName = "M-Team",
+                        torrentId = "mt-1",
+                        title = "青色 FLAC",
+                        qualityBadge = "FLAC",
+                        selectionId = "sel-mt-1",
+                    ),
+                ),
+            ),
+        )
+
+        val newlyIndexedSong = Song(
+            id = "s-new-1",
+            title = "青色",
+            album = "青色",
+            albumId = "alb-new-1",
+            artist = "测试歌手",
+            artistId = "art-new-1",
+            duration = 240,
+            bitRate = 1020,
+            suffix = "flac",
+        )
+        coEvery { repo.search("青色") } returnsMany listOf(
+            Outcome.Success(SearchResult.Empty), // initial search before indexing finishes
+            Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(newlyIndexedSong))), // refreshed automatically on ready
+        )
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = true, count = 24861, supported = true),
+        )
+
+        val indexingJob = ColaJob(id = "j-open", state = "indexing", name = "青色 FLAC", progress = 1f)
+        val readyJob = ColaJob(
+            id = "j-open",
+            state = "ready",
+            name = "青色 FLAC",
+            progress = 1f,
+            tracks = listOf(ColaTrackRef(id = "s-new-1", title = "青色", artist = "测试歌手")),
+        )
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(indexingJob)), // already indexing on open
+            Outcome.Success(listOf(indexingJob)), // poll 1 (+2.5s): still indexing
+            Outcome.Success(listOf(readyJob)),    // poll 2 (+2.5s): transitions to ready
+        )
+
+        val vm = createVm()
+        vm.updateQuery("青色")
+        advanceUntilIdle()
+        vm.searchPt()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+        coVerify(exactly = 1) { bridgeClient.search("青色", any()) }
+
+        // Open screen with job already indexing
+        vm.refreshBridgeCapabilitiesAndJobs()
+        runCurrent()
+        assertTrue(vm.state.value.hasIndexingColaJobs)
+        assertTrue(vm.state.value.hasActiveColaJobs)
+
+        // Start lifecycle-aware polling and verify ~2.5s indexing cadence + auto-scan + auto-refresh on ready
+        val pollStart = currentTime
+        vm.pollColaJobsWhileActive()
+        val pollElapsed = currentTime - pollStart
+        advanceUntilIdle()
+
+        // 2 indexing poll intervals at JOB_POLL_INDEXING_MS (2.5s each = 5.0s), then loop stops cleanly
+        assertEquals(SearchViewModel.JOB_POLL_INDEXING_MS * 2, pollElapsed)
+        assertFalse(vm.state.value.hasActiveColaJobs)
+        assertFalse(vm.state.value.hasIndexingColaJobs)
+        coVerify(exactly = 3) { bridgeClient.listColaJobs() }
+
+        // Incremental scan triggered ONCE (not duplicated across indexing polls)
+        coVerify(exactly = 1) { repo.triggerScan() }
+        // Sync called on indexing scan (replaceExisting=false) and on ready transition (replaceExisting=true)
+        verify(exactly = 1) { syncTrigger.syncNow(replaceExisting = false) }
+        verify(exactly = 1) { syncTrigger.syncNow(replaceExisting = true) }
+
+        // Local + remote library search refreshed automatically and found the newly indexed song
+        coVerify(exactly = 2) { repo.search("青色") }
+        assertEquals(listOf("s-new-1"), vm.state.value.rankedSongs.map { it.best.id })
+        // NO extended PT requery and NO auto-selection
+        coVerify(exactly = 1) { bridgeClient.search("青色", any()) }
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+    }
+
+    @Test
+    fun historicalReadyOnlyJobsNeverAutoScanOrSyncOrPoll() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.4", selectedDownload = true),
+        )
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(
+            listOf(
+                ColaJob(id = "old-1", state = "ready", name = "历史任务 1", progress = 1f),
+                ColaJob(id = "old-2", state = "completed", name = "历史任务 2", progress = 1f),
+            ),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        advanceUntilIdle()
+
+        assertFalse(vm.state.value.hasActiveColaJobs)
+        assertFalse(vm.state.value.hasIndexingColaJobs)
+        assertTrue(vm.state.value.visibleColaJobs.isEmpty())
+
+        // Polling must exit immediately with zero extra network calls
+        vm.pollColaJobsWhileActive()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { bridgeClient.listColaJobs() }
+        coVerify(exactly = 0) { repo.triggerScan() }
+        verify(exactly = 0) { syncTrigger.syncNow(any()) }
+        coVerify(exactly = 0) { repo.search(any()) }
+        coVerify(exactly = 0) { bridgeClient.search(any(), any()) }
+    }
+
+    @Test
+    fun autoIndexScanRespectsManualRefreshAndStopsCleanlyWhenScanDeniedPreservingManualFallback() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+
+        val j1 = ColaJob(id = "j-man-1", state = "indexing", name = "手动测试专辑", progress = 1f)
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(listOf(j1))
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = false, count = 24860, supported = true),
+        )
+
+        val vm = createVm()
+        vm.refreshColaJobs()
+        advanceTimeBy(150L)
+        runCurrent()
+
+        // User taps manual 刷新曲库 while auto-scan debounce is pending -> cancels auto-scan, no duplicate/loop
+        vm.scanAndRefresh()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { repo.triggerScan() }
+        verify(exactly = 1) { syncTrigger.syncNow(replaceExisting = true) }
+
+        // Separate VM where server denies startScan (e.g. non-admin Subsonic error 50 -> supported=false)
+        clearMocks(repo, syncTrigger, bridgeClient, answers = false)
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(ColaJob(id = "j-deny-1", state = "indexing", name = "权限测试 1"))),
+            Outcome.Success(listOf(ColaJob(id = "j-deny-1", state = "indexing", name = "权限测试 1"), ColaJob(id = "j-deny-2", state = "indexing", name = "权限测试 2"))),
+            Outcome.Success(listOf(ColaJob(id = "j-deny-1", state = "indexing", name = "权限测试 1"), ColaJob(id = "j-deny-2", state = "indexing", name = "权限测试 2"))),
+        )
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = false, supported = false),
+        )
+
+        val vmDenied = createVm()
+        vmDenied.refreshColaJobs()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { repo.triggerScan() }
+        assertNull(vmDenied.state.value.colaJobsError)
+
+        // Even with another indexing job, auto-scan stays disabled (no retry loop)
+        vmDenied.refreshColaJobs()
+        advanceUntilIdle()
+        coVerify(exactly = 1) { repo.triggerScan() }
+
+        // Manual fallback still works explicitly when user taps 刷新曲库
+        vmDenied.scanAndRefresh()
+        advanceUntilIdle()
+        coVerify(exactly = 2) { repo.triggerScan() }
+        verify(exactly = 1) { syncTrigger.syncNow(replaceExisting = true) }
+    }
+
+    @Test
+    fun autoIndexScanUsesBoundedBackoffOnTransientFailureAndStopsAtCap() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+
+        val jFail = ColaJob(id = "j-backoff", state = "indexing", name = "临时超时专辑", progress = 1f)
+        coEvery { bridgeClient.listColaJobs() } returns Outcome.Success(listOf(jFail))
+        coEvery { repo.triggerScan() } returns Outcome.Failure(java.io.IOException("timeout"), "网络超时")
+
+        val vm = createVm()
+        // Attempt 1 fails -> enters 3s backoff
+        vm.refreshColaJobs()
+        advanceTimeBy(SearchViewModel.AUTO_INDEX_SCAN_DEBOUNCE_MS + 100L)
+        runCurrent()
+        coVerify(exactly = 1) { repo.triggerScan() }
+
+        // Poll during backoff window must NOT fire a duplicate scan
+        vm.refreshColaJobs()
+        advanceTimeBy(1_000L)
+        runCurrent()
+        coVerify(exactly = 1) { repo.triggerScan() }
+
+        // Finish attempt 1 backoff, then trigger attempt 2
+        advanceUntilIdle()
+        vm.refreshColaJobs()
+        advanceTimeBy(SearchViewModel.AUTO_INDEX_SCAN_DEBOUNCE_MS + 100L)
+        runCurrent()
+        coVerify(exactly = 2) { repo.triggerScan() }
+
+        // Finish attempt 2 backoff, then trigger attempt 3 (reaches MAX_AUTO_INDEX_SCAN_FAILURES = 3)
+        advanceUntilIdle()
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        coVerify(exactly = 3) { repo.triggerScan() }
+
+        // Further polls for the same pending set must NOT retry past cap
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        coVerify(exactly = 3) { repo.triggerScan() }
+    }
+
+    @Test
+    fun inFlightPtSearchRetainsResultsAndClearsBusyWhenActiveJobBecomesReadyMidSearch() = runTest(testDispatcher) {
+        val enabledCfg = BridgeConfig("https://bridge.example.local:8765", "key", enabled = true)
+        every { bridgeConfigStore.config } returns MutableStateFlow(enabledCfg)
+        every { bridgeConfigStore.current() } returns enabledCfg
+        coEvery { bridgeClient.status() } returns Outcome.Success(
+            BridgeStatusResponse(ok = true, version = "2.4", selectedDownload = true),
+        )
+        coEvery { repo.triggerScan() } returns Outcome.Success(
+            LibraryScanStatus(scanning = true, count = 24861, supported = true),
+        )
+
+        val newlyIndexedSong = Song(
+            id = "s-ready-1",
+            title = "晴天",
+            album = "叶惠美",
+            albumId = "alb-ready-1",
+            artist = "周杰伦",
+            artistId = "art-1",
+            duration = 269,
+            bitRate = 1050,
+            suffix = "flac",
+        )
+        val newQuerySong = Song(
+            id = "s-next-1",
+            title = "夜曲",
+            album = "十一月的萧邦",
+            albumId = "alb-next-1",
+            artist = "周杰伦",
+            artistId = "art-1",
+            duration = 226,
+            bitRate = 980,
+            suffix = "flac",
+        )
+        val ptDeferred = CompletableDeferred<Outcome<PtSearchResponse>>()
+        coEvery { bridgeClient.search("晴天", any()) } coAnswers { ptDeferred.await() }
+        coEvery { repo.search("晴天") } returnsMany listOf(
+            Outcome.Success(SearchResult.Empty), // initial search
+            Outcome.Success(SearchResult(emptyList(), emptyList(), listOf(newlyIndexedSong))), // refreshed on ready
+        )
+        coEvery { repo.search("夜曲") } returns Outcome.Success(
+            SearchResult(emptyList(), emptyList(), listOf(newQuerySong)),
+        )
+
+        val indexingJob = ColaJob(id = "j-mid", state = "indexing", name = "叶惠美 FLAC", progress = 1f)
+        val readyJob = ColaJob(
+            id = "j-mid",
+            state = "ready",
+            name = "叶惠美 FLAC",
+            progress = 1f,
+            tracks = listOf(ColaTrackRef(id = "s-ready-1", title = "晴天", artist = "周杰伦")),
+        )
+        coEvery { bridgeClient.listColaJobs() } returnsMany listOf(
+            Outcome.Success(listOf(indexingJob)),
+            Outcome.Success(listOf(readyJob)),
+        )
+
+        val vm = createVm()
+        vm.refreshBridgeCapabilitiesAndJobs()
+        vm.updateQuery("晴天")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.hasIndexingColaJobs)
+
+        // Start extended PT search while job is indexing (remains in-flight via ptDeferred)
+        vm.searchPt()
+        runCurrent()
+        assertTrue(vm.state.value.ptBusy)
+        assertTrue(vm.state.value.ptPanelOpen)
+
+        // Active job transitions to ready mid-search -> triggers library-only refresh for same query
+        vm.refreshColaJobs()
+        advanceUntilIdle()
+        assertFalse(vm.state.value.hasActiveColaJobs)
+        assertEquals(listOf("s-ready-1"), vm.state.value.rankedSongs.map { it.best.id })
+        // PT search is still in-flight (not cancelled or reset)
+        assertTrue(vm.state.value.ptBusy)
+
+        // Now the deferred PT search resolves!
+        val mtCandidate = PtTorrentCandidate(
+            siteId = "mteam",
+            siteName = "M-Team",
+            torrentId = "mt-sunny",
+            title = "叶惠美 24bit FLAC",
+            qualityBadge = "24bit FLAC",
+            selectionId = "sel-mt-sunny",
+        )
+        ptDeferred.complete(
+            Outcome.Success(
+                PtSearchResponse(
+                    query = "晴天",
+                    results = listOf(mtCandidate),
+                    siteResults = mapOf("mteam" to listOf(mtCandidate)),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        // No duplicate server requests; PT search delivered its results and cleared ptBusy; zero auto-selection
+        coVerify(exactly = 1) { bridgeClient.search("晴天", any()) }
+        assertFalse(vm.state.value.ptBusy)
+        assertTrue(vm.state.value.ptSearched)
+        assertEquals(listOf("mt-sunny"), vm.state.value.ptResults.map { it.torrentId })
+        assertEquals(listOf("mt-sunny"), vm.state.value.ptSiteResults["mteam"]?.map { it.torrentId })
+        assertTrue(vm.state.value.selectedQueue.isEmpty())
+
+        // Subsequent query change still bumps searchTokenGen and cleanly replaces results
+        vm.updateQuery("夜曲")
+        advanceUntilIdle()
+        assertEquals(listOf("s-next-1"), vm.state.value.rankedSongs.map { it.best.id })
+        assertTrue(vm.state.value.ptResults.isEmpty())
+        assertFalse(vm.state.value.ptBusy)
     }
 }
