@@ -1,0 +1,185 @@
+name: Build & Publish Production Android Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to publish (leave blank to use v<versionName>, e.g. v0.4.18)'
+        required: false
+        default: ''
+      build_play_store_aab:
+        description: 'Also build signed Play Store AAB (.aab) as a workflow artifact'
+        type: boolean
+        required: false
+        default: false
+      skip_release_publish:
+        description: 'Build & attach artifacts only (do not create/update a GitHub Release)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Signed Release Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Validate release signing secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [ -z "$KEYSTORE_B64" ] && missing+=(ANDROID_KEYSTORE_BASE64)
+          [ -z "$STORE_PASS" ] && missing+=(ANDROID_KEYSTORE_PASSWORD)
+          [ -z "$KEY_ALIAS" ] && missing+=(ANDROID_KEY_ALIAS)
+          [ -z "$KEY_PASS" ] && missing+=(ANDROID_KEY_PASSWORD)
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing required repository secrets: ${missing[*]}. Add them under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release keystore and write release-signing.properties
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/cola-release.jks"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          cat > release-signing.properties <<EOF
+          storeFile=$KEYSTORE_PATH
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+          chmod 600 release-signing.properties
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest :app:testGithubDebugUnitTest --no-daemon
+
+      - name: Assemble signed githubRelease APK
+        run: ./gradlew :app:assembleGithubRelease --no-daemon
+
+      - name: Bundle signed playStoreRelease AAB (optional)
+        if: ${{ inputs.build_play_store_aab == true }}
+        run: ./gradlew :app:bundlePlayStoreRelease --no-daemon
+
+      - name: Verify production APK package, signature, and checksum
+        id: verify
+        run: |
+          set -euo pipefail
+          APK_IN="app/build/outputs/apk/github/release/app-github-release.apk"
+          if [ ! -f "$APK_IN" ]; then
+            echo "::error::Expected APK not found at $APK_IN"
+            exit 1
+          fi
+
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          CERT_OUT=$("$BT/apksigner" verify --print-certs "$APK_IN")
+          echo "$CERT_OUT"
+          if echo "$CERT_OUT" | grep -q "CN=Android Debug"; then
+            echo "::error::APK was signed with Android Debug key instead of the release keystore!"
+            exit 1
+          fi
+
+          BADGING=$("$BT/aapt2" dump badging "$APK_IN")
+          PKG_LINE=$(echo "$BADGING" | grep '^package:' | head -n 1)
+          echo "$PKG_LINE"
+          if ! echo "$PKG_LINE" | grep -q "name='com.colamusic'"; then
+            echo "::error::Unexpected package ID in production APK: $PKG_LINE"
+            exit 1
+          fi
+
+          VERSION_NAME=$(echo "$PKG_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not extract versionName from APK"
+            exit 1
+          fi
+
+          OUT_DIR="$RUNNER_TEMP/release-out"
+          mkdir -p "$OUT_DIR"
+          APK_NAME="Cola-Music-${VERSION_NAME}-release.apk"
+          cp "$APK_IN" "$OUT_DIR/$APK_NAME"
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          cat "$OUT_DIR/${APK_NAME}.sha256"
+
+          if [ "${{ inputs.build_play_store_aab }}" = "true" ]; then
+            AAB_IN="app/build/outputs/bundle/playStoreRelease/app-playStore-release.aab"
+            if [ -f "$AAB_IN" ]; then
+              cp "$AAB_IN" "$OUT_DIR/Cola-Music-${VERSION_NAME}-playStore.aab"
+            fi
+          fi
+
+          TAG_NAME="${{ inputs.tag_name }}"
+          if [ -z "$TAG_NAME" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              TAG_NAME="${GITHUB_REF#refs/tags/}"
+            else
+              TAG_NAME="v${VERSION_NAME}"
+            fi
+          fi
+
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "out_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cola-music-${{ steps.verify.outputs.version_name }}-prod
+          path: ${{ steps.verify.outputs.out_dir }}/*
+          retention-days: 30
+
+      - name: Publish signed APK to GitHub Release
+        if: ${{ inputs.skip_release_publish != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.verify.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.verify.outputs.version_name }}
+          APK_NAME: ${{ steps.verify.outputs.apk_name }}
+          OUT_DIR: ${{ steps.verify.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              "$OUT_DIR/$APK_NAME" \
+              "$OUT_DIR/${APK_NAME}.sha256" \
+              --clobber
+          else
+            gh release create "$TAG_NAME" \
+              "$OUT_DIR/$APK_NAME" \
+              "$OUT_DIR/${APK_NAME}.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "Cola Music ${VERSION_NAME}" \
+              --notes "Production release build (\`com.colamusic\`, v${VERSION_NAME})."
+          fi
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cola-release.jks" release-signing.properties
