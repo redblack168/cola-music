@@ -88,6 +88,10 @@ class SearchViewModel @Inject constructor(
     private var remoteSearchJob: Job? = null
     private var ptSearchJob: Job? = null
     private var scanJob: Job? = null
+    private var autoIndexScanJob: Job? = null
+    private val autoScannedIndexingJobIds = HashSet<String>()
+    private var autoIndexScanDisabled = false
+    private var autoIndexScanFailures = 0
     private var bridgeRefreshJob: Job? = null
     private var submitJob: Job? = null
     private var capabilitiesLoaded = false
@@ -99,6 +103,11 @@ class SearchViewModel @Inject constructor(
                     cur.copy(bridgeConfigured = true)
                 } else {
                     capabilitiesLoaded = false
+                    autoIndexScanJob?.cancel()
+                    autoIndexScanJob = null
+                    autoScannedIndexingJobIds.clear()
+                    autoIndexScanDisabled = false
+                    autoIndexScanFailures = 0
                     cur.copy(
                         bridgeConfigured = false,
                         bridgeManualImport = false,
@@ -111,6 +120,7 @@ class SearchViewModel @Inject constructor(
                         bridgeMteamAuthFailed = false,
                         selectedQueue = emptyList(),
                         confirmingSelectedQueue = false,
+                        pendingSingleDownload = null,
                         pendingTorrentImports = emptyList(),
                         colaJobs = emptyList(),
                         colaJobsError = null,
@@ -226,6 +236,11 @@ class SearchViewModel @Inject constructor(
      */
     fun scanAndRefresh() {
         if (scanJob?.isActive == true) return
+        autoIndexScanJob?.cancel()
+        autoIndexScanJob = null
+        autoIndexScanDisabled = false
+        autoIndexScanFailures = 0
+        autoScannedIndexingJobIds.addAll(currentVisibleIndexingJobIds())
         scanJob = viewModelScope.launch {
             _state.update {
                 it.copy(
@@ -289,13 +304,23 @@ class SearchViewModel @Inject constructor(
             is Outcome.Success -> {
                 capabilitiesLoaded = true
                 val st = statusOut.value
-                val siteMap = st.sites.associateBy { it.id.trim().lowercase() }
-                val dicSite = siteMap["dic"]
+                val siteMap = LinkedHashMap<String, BridgeSiteStatus>(st.sites.size)
+                for (site in st.sites) {
+                    val normId = SourceFilter.normalizeSiteId(site.id) ?: continue
+                    val existing = siteMap[normId]
+                    val cleanName = SourceFilter.resolveDisplayName(normId, site.name)
+                    if (existing == null) {
+                        siteMap[normId] = site.copy(id = normId, name = cleanName)
+                    } else if (existing.name == normId && cleanName != normId) {
+                        siteMap[normId] = existing.copy(name = cleanName)
+                    }
+                }
+                val dicSite = siteMap[SourceFilter.DIC_ID]
                 val dicPhoneOnly = dicSite?.isPhoneOnly == true
                 val dicFailed = dicSite != null && !dicSite.ok && !dicPhoneOnly
-                val mteamFailed = siteMap["mteam"]?.let { !it.ok && !it.isPhoneOnly } ?: false
+                val mteamFailed = siteMap[SourceFilter.MTEAM_ID]?.let { !it.ok && !it.isPhoneOnly } ?: false
                 _state.update { cur ->
-                    cur.copy(
+                    val updated = cur.copy(
                         bridgeManualImport = st.manualImport,
                         bridgeSelectedDownload = st.selectedDownload,
                         bridgeMusicDestination = st.resolvedMusicDestination,
@@ -304,6 +329,12 @@ class SearchViewModel @Inject constructor(
                         bridgeDicPhoneOnly = dicPhoneOnly,
                         bridgeDicAuthFailed = dicFailed,
                         bridgeMteamAuthFailed = mteamFailed,
+                    )
+                    updated.copy(
+                        selectedSourceFilter = reconcileSelectedFilter(
+                            current = updated.selectedSourceFilter,
+                            available = updated.availableSourceFilters,
+                        ),
                     )
                 }
             }
@@ -314,11 +345,10 @@ class SearchViewModel @Inject constructor(
     }
 
     /**
-     * Explicit user-triggered extended search (one network call serves all four providers).
-     * Preserves server rank; reconciles stale `selection_id` tokens across global and per-site
-     * results without duplicating, and preselects the best compatible lossless/high bit depth
-     * release from global results. Records history deliberately only if no history delete/clear
-     * occurred while in flight.
+     * Explicit user-triggered extended search (one network call serves all configured providers).
+     * Preserves server rank, reconciles stale `selection_id` tokens for existing manually selected
+     * items across global and per-site results without duplicating, and never auto-selects any
+     * release. Records history deliberately only if no history delete/clear occurred while in flight.
      */
     fun searchPt() {
         val q = _state.value.query.trim()
@@ -379,7 +409,6 @@ class SearchViewModel @Inject constructor(
                     val data = outcome.value
                     val resolvedPerSite = data.resolvedSiteResults()
                     val canSelect = _state.value.bridgeSelectedDownload
-                    val preselected = if (canSelect) pickDefaultSelection(data.results) else null
                     _state.update { cur ->
                         val nextQueue = if (canSelect) {
                             reconcileSelectionQueue(
@@ -387,12 +416,21 @@ class SearchViewModel @Inject constructor(
                                 freshResults = data.results,
                                 freshSiteResults = resolvedPerSite,
                                 query = q,
-                                preselected = preselected,
                             )
                         } else {
                             cur.selectedQueue
                         }
-                        cur.copy(
+                        val nextPendingSingle = if (canSelect && cur.pendingSingleDownload != null) {
+                            reconcileSelectionQueue(
+                                existing = listOf(cur.pendingSingleDownload),
+                                freshResults = data.results,
+                                freshSiteResults = resolvedPerSite,
+                                query = q,
+                            ).firstOrNull()
+                        } else {
+                            cur.pendingSingleDownload
+                        }
+                        val updated = cur.copy(
                             ptBusy = false,
                             ptSearched = true,
                             ptResults = data.results, // Preserve server rank strictly
@@ -402,6 +440,13 @@ class SearchViewModel @Inject constructor(
                             ptSiteErrors = data.siteErrors,
                             ptError = null,
                             selectedQueue = nextQueue,
+                            pendingSingleDownload = nextPendingSingle,
+                        )
+                        updated.copy(
+                            selectedSourceFilter = reconcileSelectedFilter(
+                                current = updated.selectedSourceFilter,
+                                available = updated.availableSourceFilters,
+                            ),
                         )
                     }
                     val hasAnyProviderHit = data.results.isNotEmpty() || resolvedPerSite.values.any { it.isNotEmpty() }
@@ -424,7 +469,10 @@ class SearchViewModel @Inject constructor(
 
     /** Switches provider tab locally with ZERO network calls and NEVER auto-queues another release. */
     fun selectSourceFilter(filter: SourceFilter) {
-        _state.update { it.copy(selectedSourceFilter = filter, ptShowAllResults = false) }
+        _state.update { cur ->
+            val resolved = reconcileSelectedFilter(filter, cur.availableSourceFilters)
+            cur.copy(selectedSourceFilter = resolved, ptShowAllResults = false)
+        }
     }
 
     fun dismissPtPanel() {
@@ -458,17 +506,24 @@ class SearchViewModel @Inject constructor(
         }
     }
 
-    /** Toggles DIC freeleech token opt-in for an eligible DIC item inside confirmation. */
+    /** Toggles DIC freeleech token opt-in for an eligible DIC item inside single or batch confirmation. */
     fun toggleSelectedItemCoupon(selectionId: String) {
         _state.update { cur ->
-            val next = cur.selectedQueue.map { item ->
+            val nextQueue = cur.selectedQueue.map { item ->
                 if (item.selectionId == selectionId && item.canToggleCoupon) {
                     item.copy(useCoupon = !item.useCoupon, lastError = null, failureKind = null)
                 } else {
                     item
                 }
             }
-            cur.copy(selectedQueue = next)
+            val nextSingle = cur.pendingSingleDownload?.let { single ->
+                if (single.selectionId == selectionId && single.canToggleCoupon) {
+                    single.copy(useCoupon = !single.useCoupon, lastError = null, failureKind = null)
+                } else {
+                    single
+                }
+            }
+            cur.copy(selectedQueue = nextQueue, pendingSingleDownload = nextSingle)
         }
     }
 
@@ -507,18 +562,33 @@ class SearchViewModel @Inject constructor(
     fun refreshExpiredSelection(item: SelectedPtItem) {
         val targetQuery = item.searchQuery.trim().ifEmpty { item.title.trim() }
         if (targetQuery.isEmpty()) return
-        _state.update { it.copy(confirmingSelectedQueue = false, query = targetQuery) }
+        _state.update {
+            it.copy(
+                confirmingSelectedQueue = false,
+                pendingSingleDownload = null,
+                query = targetQuery,
+            )
+        }
         searchPt()
     }
 
-    /** Opens the single explicit Chinese confirmation dialog for the collected selection(s). */
+    /** Opens the single explicit Chinese confirmation dialog for the manually collected selection(s). */
     fun requestConfirmSelectedQueue() {
         val cur = _state.value
         if (!cur.bridgeSelectedDownload || cur.selectedQueue.isEmpty() || cur.selectedSubmitBusy) return
-        _state.update { it.copy(confirmingSelectedQueue = true, fnosActionError = null) }
+        _state.update {
+            it.copy(
+                pendingSingleDownload = null,
+                confirmingSelectedQueue = true,
+                fnosActionError = null,
+            )
+        }
     }
 
-    /** Convenience for per-result download button: ensures the release is selected (refreshing stale token) and opens confirmation. */
+    /**
+     * Explicit single-item download action gated by its own confirmation dialog.
+     * NEVER mutates or silently submits previously selected unrelated items in [SearchState.selectedQueue].
+     */
     fun requestSingleSelectDownload(candidate: PtTorrentCandidate) {
         val cur = _state.value
         val sid = candidate.selectionId?.trim()
@@ -526,19 +596,97 @@ class SearchViewModel @Inject constructor(
         val rKey = candidate.stableReleaseKey
         _state.update { state ->
             val freshItem = candidate.toSelectedItem(state.query.trim())
-            val idx = state.selectedQueue.indexOfFirst { it.selectionId == sid || it.releaseKey == rKey }
-            val next = if (idx >= 0) {
-                val existing = state.selectedQueue[idx]
-                val merged = if (freshItem.canToggleCoupon) freshItem.copy(useCoupon = existing.useCoupon) else freshItem
-                state.selectedQueue.toMutableList().apply { set(idx, merged) }
+            val existing = state.selectedQueue.firstOrNull { it.selectionId == sid || it.releaseKey == rKey }
+            val prepared = if (existing != null && freshItem.canToggleCoupon) {
+                freshItem.copy(useCoupon = existing.useCoupon)
             } else {
-                state.selectedQueue + freshItem
+                freshItem
             }
             state.copy(
-                selectedQueue = next,
-                confirmingSelectedQueue = true,
+                pendingSingleDownload = prepared,
+                confirmingSelectedQueue = false,
                 fnosActionError = null,
             )
+        }
+    }
+
+    fun dismissConfirmSingleDownload() {
+        _state.update { it.copy(pendingSingleDownload = null) }
+    }
+
+    /**
+     * Submits ONLY the single item in [SearchState.pendingSingleDownload] after explicit user
+     * confirmation. Never submits unrelated checked items in [SearchState.selectedQueue].
+     * No retries and no silent regular fallback on coupon failure.
+     */
+    fun confirmSingleDownload() {
+        val cur = _state.value
+        val item = cur.pendingSingleDownload
+        if (!cur.bridgeSelectedDownload || item == null || submitJob?.isActive == true) {
+            _state.update { it.copy(pendingSingleDownload = null) }
+            return
+        }
+        submitJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    pendingSingleDownload = null,
+                    selectedSubmitBusy = true,
+                    submitProgress = BatchSubmitProgress(1, 1, item.title),
+                    fnosActionError = null,
+                    lastBatchSummary = null,
+                )
+            }
+            val usedCoupon = item.canToggleCoupon && item.useCoupon
+            val outcome = withContext(ioDispatcher) {
+                if (usedCoupon) {
+                    bridgeClient.selectDownloadWithCoupon(item.selectionId)
+                } else {
+                    bridgeClient.selectDownload(item.selectionId)
+                }
+            }
+            when (outcome) {
+                is Outcome.Success -> {
+                    val job = outcome.value
+                    val banner = if (job.isReady) {
+                        "已就绪（共 1 项），可直接搜索播放"
+                    } else {
+                        buildBatchBanner(succeeded = 1, failed = 0, actionVerb = "提交")
+                    }
+                    _state.update { state ->
+                        val nextQueue = state.selectedQueue.filterNot {
+                            it.selectionId == item.selectionId || it.releaseKey == item.releaseKey
+                        }
+                        state.copy(
+                            selectedSubmitBusy = false,
+                            submitProgress = null,
+                            selectedQueue = nextQueue,
+                            colaJobs = upsertColaJob(state.colaJobs, job),
+                            dismissedColaJobIds = state.dismissedColaJobIds - job.id,
+                            lastBatchSummary = BatchSubmitSummary(succeededNames = listOf(item.title), failures = emptyList()),
+                            colaTasksOpen = if (!job.isReady) true else state.colaTasksOpen,
+                            actionBanner = banner,
+                            fnosActionError = null,
+                        )
+                    }
+                }
+                is Outcome.Failure -> {
+                    val reason = outcome.message ?: outcome.error.message ?: "提交失败"
+                    val kind = classifyDownloadFailure(reason, usedCoupon = usedCoupon)
+                    val failedItem = item.copy(lastError = reason, failureKind = kind)
+                    _state.update { state ->
+                        state.copy(
+                            selectedSubmitBusy = false,
+                            submitProgress = null,
+                            pendingSingleDownload = failedItem,
+                            lastBatchSummary = BatchSubmitSummary(
+                                succeededNames = emptyList(),
+                                failures = listOf(item.title to reason),
+                            ),
+                            fnosActionError = null,
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -875,12 +1023,15 @@ class SearchViewModel @Inject constructor(
             is Outcome.Success -> {
                 val fresh = outcome.value
                 val freshIds = fresh.mapTo(HashSet()) { it.id }
+                var newlyCompleted = false
+                var visibleIndexingIds: Set<String> = emptySet()
                 _state.update { cur ->
                     val prevActiveIds = cur.visibleColaJobs.filter { it.isActive }.mapTo(HashSet()) { it.id }
                     val newlyCompletedJobs = fresh.filter { it.id in prevActiveIds && it.isReady }
-                    val newlyCompleted = newlyCompletedJobs.isNotEmpty()
+                    newlyCompleted = newlyCompletedJobs.isNotEmpty()
                     val keptDismissed = cur.dismissedColaJobIds.filterTo(HashSet()) { it in freshIds }
                     val nextVisible = fresh.filterNot { it.isReady || it.id in keptDismissed }
+                    visibleIndexingIds = nextVisible.filter { it.isIndexing }.mapTo(LinkedHashSet()) { it.id }
                     val shouldAutoClose = newlyCompleted && nextVisible.isEmpty()
                     val completionBanner = when {
                         !newlyCompleted -> cur.actionBanner
@@ -896,6 +1047,27 @@ class SearchViewModel @Inject constructor(
                         colaTasksOpen = if (shouldAutoClose) false else cur.colaTasksOpen,
                         actionBanner = if (cur.actionBanner == null) completionBanner else cur.actionBanner,
                     )
+                }
+
+                // Coalesce automatic incremental Navidrome scan ONLY for active `indexing` jobs
+                // (never for historical ready-only jobs, never full rescan, never sending credentials to NAS).
+                autoScannedIndexingJobIds.retainAll(visibleIndexingIds)
+                if (visibleIndexingIds.isEmpty()) {
+                    autoIndexScanJob?.cancel()
+                    autoIndexScanJob = null
+                    autoIndexScanFailures = 0
+                } else {
+                    scheduleAutoIndexScanIfNeeded(visibleIndexingIds)
+                }
+
+                // Auto-sync local cache and refresh active local/remote library search when jobs transition
+                // from active -> ready (never re-runs extended PT search and never selects any release).
+                if (newlyCompleted) {
+                    syncTrigger.syncNow(replaceExisting = true)
+                    val currentQuery = _state.value.query
+                    if (currentQuery.isNotBlank()) {
+                        refreshLibrarySearchOnly(currentQuery)
+                    }
                 }
             }
             is Outcome.Failure -> {
@@ -914,10 +1086,89 @@ class SearchViewModel @Inject constructor(
         }
     }
 
+    private fun currentVisibleIndexingJobIds(): Set<String> =
+        _state.value.visibleColaJobs.filter { it.isIndexing }.mapTo(LinkedHashSet()) { it.id }
+
+    private fun scheduleAutoIndexScanIfNeeded(indexingIds: Set<String>) {
+        if (autoIndexScanDisabled) return
+        if (scanJob?.isActive == true) return
+        val unscanned = indexingIds - autoScannedIndexingJobIds
+        if (unscanned.isEmpty()) return
+        if (autoIndexScanJob?.isActive == true) return
+
+        autoIndexScanJob = viewModelScope.launch {
+            try {
+                // Debounce briefly to coalesce multiple jobs entering `indexing` in the same batch.
+                delay(AUTO_INDEX_SCAN_DEBOUNCE_MS)
+                if (autoIndexScanDisabled || scanJob?.isActive == true) return@launch
+                val batchIds = currentVisibleIndexingJobIds() - autoScannedIndexingJobIds
+                if (batchIds.isEmpty()) return@launch
+
+                when (val scanOutcome = withContext(ioDispatcher) { repo.triggerScan() }) {
+                    is Outcome.Success -> {
+                        autoScannedIndexingJobIds.addAll(batchIds)
+                        autoIndexScanFailures = 0
+                        if (scanOutcome.value.supported) {
+                            syncTrigger.syncNow(replaceExisting = false)
+                        } else {
+                            // Server or non-admin account denied scan; keep manual fallback without retrying.
+                            autoIndexScanDisabled = true
+                        }
+                    }
+                    is Outcome.Failure -> {
+                        autoIndexScanFailures++
+                        if (autoIndexScanFailures >= MAX_AUTO_INDEX_SCAN_FAILURES) {
+                            autoScannedIndexingJobIds.addAll(batchIds)
+                        } else {
+                            val backoffMs = (AUTO_INDEX_SCAN_BACKOFF_MS * (1L shl (autoIndexScanFailures - 1)))
+                                .coerceAtMost(MAX_AUTO_INDEX_SCAN_BACKOFF_MS)
+                            delay(backoffMs)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                autoIndexScanJob = null
+            }
+        }
+    }
+
+    /**
+     * Refreshes ONLY local Room/FTS and Navidrome remote library search for [raw] after a job
+     * transitions to `ready`. Preserves `searchTokenGen` (unchanged query) so any in-flight
+     * extended `searchPt()` for the same query still delivers its results and clears `ptBusy`,
+     * while cancelling previous local/remote jobs and keeping subsequent query changes guarded.
+     * Preserves any open extended panel / banner / selection state, NEVER re-queries extended PT
+     * sources, NEVER selects a release, and NEVER records history.
+     */
+    private fun refreshLibrarySearchOnly(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        val token = searchTokenGen.get()
+        localSearchJob?.cancel()
+        remoteSearchJob?.cancel()
+        val scopedFolder = repo.selectedMusicFolderId.value != null
+        _state.update { cur ->
+            cur.copy(
+                localBusy = !scopedFolder,
+                remoteBusy = true,
+                searchError = null,
+            )
+        }
+        launchProgressiveSearch(
+            raw = trimmed,
+            token = token,
+            immediateLocal = true,
+            immediateRemote = true,
+            scopedFolder = scopedFolder,
+        )
+    }
+
     /**
      * Bounded lifecycle-aware polling loop invoked while SearchScreen is STARTED and active jobs
-     * (`queued`, `downloading`, `indexing`) exist. Keeps polling at a slower cadence even when the
-     * task drawer is collapsed so the header badge clears automatically the moment a download finishes.
+     * (`queued`, `downloading`, `indexing`) exist. Uses a ~2.5s cadence while any job is `indexing`
+     * so `ready` transitions are picked up promptly, and stops immediately once no active jobs remain.
      * Never autoplays.
      */
     suspend fun pollColaJobsWhileActive() {
@@ -925,7 +1176,11 @@ class SearchViewModel @Inject constructor(
         while (cycles < MAX_JOB_POLL_CYCLES) {
             val cur = _state.value
             if (!cur.bridgeConfigured || !cur.hasActiveColaJobs) break
-            val interval = if (cur.colaTasksOpen) JOB_POLL_INTERVAL_MS else JOB_POLL_BACKGROUND_MS
+            val interval = when {
+                cur.hasIndexingColaJobs -> JOB_POLL_INDEXING_MS
+                cur.colaTasksOpen -> JOB_POLL_INTERVAL_MS
+                else -> JOB_POLL_BACKGROUND_MS
+            }
             delay(interval)
             val afterDelay = _state.value
             if (!afterDelay.bridgeConfigured || !afterDelay.hasActiveColaJobs) break
@@ -1279,16 +1534,20 @@ class SearchViewModel @Inject constructor(
     companion object {
         internal const val LOCAL_DEBOUNCE_MS = 60L
         internal const val REMOTE_DEBOUNCE_MS = 250L
-        internal const val TOP_PT_RESULTS_LIMIT = 3
+        internal const val TOP_PT_RESULTS_LIMIT = 10
         internal const val SITE_PT_RESULTS_LIMIT = 10
         internal const val MAX_TORRENT_BATCH = 10
+        internal const val JOB_POLL_INDEXING_MS = 2_500L
         internal const val JOB_POLL_INTERVAL_MS = 4_000L
         internal const val JOB_POLL_BACKGROUND_MS = 10_000L
-        internal const val MAX_JOB_POLL_CYCLES = 45
+        internal const val JOB_POLL_RESUME_PAUSE_MS = 15_000L
+        internal const val MAX_JOB_POLL_CYCLES = 60
+        internal const val AUTO_INDEX_SCAN_DEBOUNCE_MS = 600L
+        internal const val AUTO_INDEX_SCAN_BACKOFF_MS = 3_000L
+        internal const val MAX_AUTO_INDEX_SCAN_BACKOFF_MS = 12_000L
+        internal const val MAX_AUTO_INDEX_SCAN_FAILURES = 3
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val INCOMPATIBLE_FORMAT_REGEX = Regex("\\b(dsd|dsf|dff|sacd|iso|ape|tak|dts)\\b", RegexOption.IGNORE_CASE)
-        private val COMPATIBLE_LOSSLESS_REGEX = Regex("(flac|alac|wav|aiff|无损|lossless)", RegexOption.IGNORE_CASE)
-        private val HIGH_BIT_DEPTH_REGEX = Regex("(24\\s*-?\\s*bit|32\\s*-?\\s*bit|hi-?res|96\\s*khz|192\\s*khz)", RegexOption.IGNORE_CASE)
 
         internal fun isFormatIncompatible(c: PtTorrentCandidate): Boolean {
             val text = "${c.qualityBadge} ${c.format} ${c.encoding} ${c.title} ${c.qualityTier}"
@@ -1333,51 +1592,17 @@ class SearchViewModel @Inject constructor(
         }
 
         /**
-         * Selects the single best default preselection among selectable PT results (preferring top 3),
-         * favoring compatible lossless / high bit depth releases (FLAC/ALAC/WAV/24-bit/Hi-Res) over
-         * incompatible formats (DSD/ISO/APE) or lossy formats, while preserving server rank on ties.
-         * Never selects candidates without a non-blank `selection_id`.
+         * Refreshes ONLY existing user-selected items whose `stableReleaseKey` matches a fresh
+         * candidate (replacing stale `selection_id` tokens in-place while preserving explicit DIC
+         * coupon toggles). NEVER auto-selects or appends any unselected candidate.
          */
-        internal fun pickDefaultSelection(candidates: List<PtTorrentCandidate>): PtTorrentCandidate? {
-            val topSelectable = candidates.take(TOP_PT_RESULTS_LIMIT).filter { !it.selectionId.isNullOrBlank() }
-            val pool = if (topSelectable.isNotEmpty()) {
-                topSelectable
-            } else {
-                candidates.filter { !it.selectionId.isNullOrBlank() }
-            }
-            if (pool.isEmpty()) return null
-            return pool.withIndex().maxWithOrNull(
-                compareBy<IndexedValue<PtTorrentCandidate>>(
-                    { compatibilityScore(it.value) },
-                    { -it.index }, // preserve server rank strictly on ties
-                ),
-            )?.value
-        }
-
-        private fun compatibilityScore(c: PtTorrentCandidate): Int {
-            if (isFormatIncompatible(c)) return 10
-            val text = "${c.qualityBadge} ${c.format} ${c.encoding} ${c.title} ${c.qualityTier}"
-
-            val isHighBitDepth = HIGH_BIT_DEPTH_REGEX.containsMatchIn(text) ||
-                c.qualityTier.equals("hi_res", ignoreCase = true)
-            val isCompatibleLossless = COMPATIBLE_LOSSLESS_REGEX.containsMatchIn(text) ||
-                c.qualityTier.equals("lossless", ignoreCase = true) ||
-                isHighBitDepth
-
-            return when {
-                isCompatibleLossless && isHighBitDepth -> 40
-                isCompatibleLossless -> 30
-                else -> 20
-            }
-        }
-
         internal fun reconcileSelectionQueue(
             existing: List<SelectedPtItem>,
             freshResults: List<PtTorrentCandidate>,
             freshSiteResults: Map<String, List<PtTorrentCandidate>> = emptyMap(),
             query: String,
-            preselected: PtTorrentCandidate?,
         ): List<SelectedPtItem> {
+            if (existing.isEmpty()) return emptyList()
             val freshByRelease = LinkedHashMap<String, PtTorrentCandidate>(freshResults.size + 12)
             for (c in freshResults) {
                 if (!c.selectionId.isNullOrBlank()) {
@@ -1391,8 +1616,8 @@ class SearchViewModel @Inject constructor(
                     }
                 }
             }
-            val seenReleaseKeys = HashSet<String>(existing.size + 1)
-            val reconciled = ArrayList<SelectedPtItem>(existing.size + 1)
+            val seenReleaseKeys = HashSet<String>(existing.size)
+            val reconciled = ArrayList<SelectedPtItem>(existing.size)
             for (item in existing) {
                 val refreshed = freshByRelease[item.releaseKey]
                 val nextItem = if (refreshed != null) {
@@ -1405,13 +1630,6 @@ class SearchViewModel @Inject constructor(
                 }
                 if (seenReleaseKeys.add(nextItem.releaseKey)) {
                     reconciled.add(nextItem)
-                }
-            }
-            val preSid = preselected?.selectionId?.trim()
-            if (preselected != null && !preSid.isNullOrEmpty()) {
-                val key = preselected.stableReleaseKey
-                if (seenReleaseKeys.add(key) && reconciled.none { it.selectionId == preSid }) {
-                    reconciled.add(preselected.toSelectedItem(query))
                 }
             }
             return reconciled
@@ -1445,19 +1663,96 @@ class SearchViewModel @Inject constructor(
             val cp = ch.code
             cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF
         }
+
+        internal fun reconcileSelectedFilter(
+            current: SourceFilter,
+            available: List<SourceFilter>,
+        ): SourceFilter {
+            val targetId = current.siteId ?: return SourceFilter.ALL
+            return available.firstOrNull { it.siteId == targetId } ?: SourceFilter.ALL
+        }
     }
 }
 
-enum class SourceFilter(val siteId: String?, val label: String) {
-    ALL(null, "全部"),
-    MTEAM("mteam", "M-Team"),
-    DIC("dic", "DIC Music"),
-    ONE_PTBA("1ptba", "1PTBA"),
-    FIFTY_TWO_PT("52pt", "52PT"),
-    ;
-
+/**
+ * Dynamic source filter pill (`全部` plus per-provider tabs discovered from `status.sites`,
+ * `site_results`, `results`, and `site_errors`).
+ *
+ * Provider-specific rules remain strictly scoped by normalized `siteId`:
+ * - Recent-50 listing note: `1ptba` and `52pt` only.
+ * - Freeleech token opt-in & manual phone fallback: `dic` only.
+ */
+data class SourceFilter(
+    val siteId: String?,
+    val label: String,
+) {
+    val isAll: Boolean get() = siteId == null
+    val isDic: Boolean get() = siteId == DIC_ID
+    val isMteam: Boolean get() = siteId == MTEAM_ID
     val isRecentListingOnly: Boolean
-        get() = this == ONE_PTBA || this == FIFTY_TWO_PT
+        get() = siteId == ONE_PTBA_ID || siteId == FIFTY_TWO_PT_ID || siteId == PTHIVE_ID
+
+    companion object {
+        const val MTEAM_ID = "mteam"
+        const val DIC_ID = "dic"
+        const val ONE_PTBA_ID = "1ptba"
+        const val FIFTY_TWO_PT_ID = "52pt"
+        const val LUNACD_ID = "lunacd"
+        const val PTHIVE_ID = "pthive"
+
+        val ALL = SourceFilter(null, "全部")
+        val MTEAM = SourceFilter(MTEAM_ID, "M-Team")
+        val DIC = SourceFilter(DIC_ID, "DIC Music")
+        val ONE_PTBA = SourceFilter(ONE_PTBA_ID, "1PTBA")
+        val FIFTY_TWO_PT = SourceFilter(FIFTY_TWO_PT_ID, "52PT")
+        val LUNACD = SourceFilter(LUNACD_ID, "LunaCD")
+        val PTHIVE = SourceFilter(PTHIVE_ID, "PTHive")
+
+        internal val DEFAULT_SITE_FILTERS = listOf(MTEAM, DIC, ONE_PTBA, FIFTY_TWO_PT)
+
+        private val KNOWN_DISPLAY_NAMES = mapOf(
+            MTEAM_ID to "M-Team",
+            DIC_ID to "DIC Music",
+            ONE_PTBA_ID to "1PTBA",
+            FIFTY_TWO_PT_ID to "52PT",
+            LUNACD_ID to "LunaCD",
+            PTHIVE_ID to "PTHive",
+        )
+
+        private val WHITESPACE = Regex("\\s+")
+        private const val MAX_ID_LENGTH = 48
+        private const val MAX_LABEL_LENGTH = 24
+
+        /** Normalizes a raw site identifier safely; returns null for blank or malformed IDs. */
+        fun normalizeSiteId(raw: String?): String? {
+            if (raw == null) return null
+            val cleaned = raw.trim().lowercase().filter { !it.isISOControl() }
+            if (cleaned.isEmpty() || cleaned.length > MAX_ID_LENGTH) return null
+            return cleaned
+        }
+
+        /** Sanitizes a display label safely (maps control chars to spaces, collapses whitespace, caps length). */
+        fun sanitizeLabel(raw: String?): String? {
+            if (raw == null) return null
+            val cleaned = raw
+                .map { if (it.isISOControl()) ' ' else it }
+                .joinToString("")
+                .trim()
+                .replace(WHITESPACE, " ")
+            if (cleaned.isEmpty()) return null
+            return if (cleaned.length > MAX_LABEL_LENGTH) cleaned.take(MAX_LABEL_LENGTH - 1) + "…" else cleaned
+        }
+
+        fun resolveDisplayName(siteId: String, candidateName: String? = null): String =
+            sanitizeLabel(candidateName)
+                ?: KNOWN_DISPLAY_NAMES[siteId]
+                ?: siteId
+
+        fun forSite(rawSiteId: String, rawLabel: String? = null): SourceFilter? {
+            val normalized = normalizeSiteId(rawSiteId) ?: return null
+            return SourceFilter(normalized, resolveDisplayName(normalized, rawLabel))
+        }
+    }
 }
 
 enum class DownloadFailureKind {
@@ -1492,7 +1787,7 @@ data class SelectedPtItem(
     val lastError: String? = null,
     val failureKind: DownloadFailureKind? = null,
 ) {
-    val isDic: Boolean get() = siteId.equals("dic", ignoreCase = true)
+    val isDic: Boolean get() = siteId.equals(SourceFilter.DIC_ID, ignoreCase = true)
     val canToggleCoupon: Boolean get() = isDic && couponEligible && !isFreeleech
     val hasFailed: Boolean get() = !lastError.isNullOrBlank()
 }
@@ -1539,9 +1834,10 @@ data class SearchState(
     val ptSiteResults: Map<String, List<PtTorrentCandidate>> = emptyMap(),
     val ptSiteErrors: Map<String, String> = emptyMap(),
     val ptError: String? = null,
-    // Multi-search selection queue for selected_download + selection_id
+    // Manual multi-search selection queue (never auto-selected) & isolated single-item confirmation
     val selectedQueue: List<SelectedPtItem> = emptyList(),
     val confirmingSelectedQueue: Boolean = false,
+    val pendingSingleDownload: SelectedPtItem? = null,
     val selectedSubmitBusy: Boolean = false,
     val submitProgress: BatchSubmitProgress? = null,
     val lastBatchSummary: BatchSubmitSummary? = null,
@@ -1565,6 +1861,7 @@ data class SearchState(
         get() = colaJobs.filterNot { it.isReady || it.id in dismissedColaJobIds }
 
     val hasActiveColaJobs: Boolean get() = visibleColaJobs.any { it.isActive }
+    val hasIndexingColaJobs: Boolean get() = visibleColaJobs.any { it.isIndexing }
     val activeColaJobCount: Int get() = visibleColaJobs.count { it.isActive }
     val failedColaJobCount: Int get() = visibleColaJobs.count { it.isError }
     val readyColaJobCount: Int get() = colaJobs.count { it.isReady }
@@ -1586,6 +1883,62 @@ data class SearchState(
     fun isCandidateFormatIncompatible(candidate: PtTorrentCandidate): Boolean =
         SearchViewModel.isFormatIncompatible(candidate)
 
+    /**
+     * Dynamically discovered source filters: `全部` is always first, followed by per-site filters
+     * discovered from `status.sites`, `site_results` (including empty arrays), global `results`,
+     * and `site_errors`, with safe fallback to the 4 baseline sites on older/offline bridges.
+     */
+    val availableSourceFilters: List<SourceFilter>
+        get() {
+            val ordered = LinkedHashMap<String, SourceFilter>()
+            fun register(rawId: String?, rawName: String? = null) {
+                val id = SourceFilter.normalizeSiteId(rawId) ?: return
+                val existing = ordered[id]
+                val resolved = SourceFilter.resolveDisplayName(id, rawName)
+                if (existing == null) {
+                    ordered[id] = SourceFilter(id, resolved)
+                } else if (existing.label == id && resolved != id) {
+                    ordered[id] = SourceFilter(id, resolved)
+                }
+            }
+
+            if (bridgeSites.isNotEmpty()) {
+                for ((id, site) in bridgeSites) {
+                    register(id, site.name)
+                }
+            } else {
+                for (base in SourceFilter.DEFAULT_SITE_FILTERS) {
+                    register(base.siteId, base.label)
+                }
+            }
+
+            for ((rawKey, list) in ptSiteResults) {
+                val candidateName = list.firstOrNull { !it.siteName.isNullOrBlank() }?.siteName
+                register(rawKey, candidateName)
+            }
+
+            for (c in ptResults) {
+                register(c.siteId, c.siteName)
+            }
+
+            for ((rawErrKey, rawErrVal) in ptSiteErrors) {
+                if (rawErrVal.isBlank()) continue
+                val cleanErrKey = SourceFilter.normalizeSiteId(rawErrKey) ?: continue
+                val alreadyMatched = ordered.values.any { f ->
+                    f.siteId.equals(cleanErrKey, ignoreCase = true) ||
+                        f.label.equals(rawErrKey.trim(), ignoreCase = true)
+                }
+                if (!alreadyMatched) {
+                    register(cleanErrKey, rawErrKey)
+                }
+            }
+
+            return buildList(ordered.size + 1) {
+                add(SourceFilter.ALL)
+                addAll(ordered.values)
+            }
+        }
+
     /** Candidates for the currently selected filter tab (global `results` or per-provider `site_results`). */
     val currentSourceCandidates: List<PtTorrentCandidate>
         get() = when (val sid = selectedSourceFilter.siteId) {
@@ -1593,9 +1946,9 @@ data class SearchState(
             else -> ptSiteResults[sid].orEmpty()
         }
 
-    /** Global `全部` shows top 3; each individual PT site shows top 10. */
+    /** Both global `全部` and each individual site tab show top 10 by default. */
     val activeSourceResultLimit: Int
-        get() = if (selectedSourceFilter == SourceFilter.ALL) {
+        get() = if (selectedSourceFilter.isAll) {
             SearchViewModel.TOP_PT_RESULTS_LIMIT
         } else {
             SearchViewModel.SITE_PT_RESULTS_LIMIT
@@ -1616,10 +1969,26 @@ data class SearchState(
     fun siteStatusFor(filter: SourceFilter): BridgeSiteStatus? =
         filter.siteId?.let { bridgeSites[it] }
 
+    /**
+     * Honors optional server-provided `status.sites[].recent_only` when present;
+     * falls back to known recent-feed sites (`1ptba`, `52pt`, `pthive`) when missing.
+     * Never applies to `全部`.
+     */
+    fun isSiteRecentOnly(filter: SourceFilter): Boolean {
+        val sid = filter.siteId ?: return false
+        val explicit = bridgeSites[sid]?.recentOnly
+        if (explicit != null) return explicit
+        return filter.isRecentListingOnly
+    }
+
     fun siteErrorFor(filter: SourceFilter): String? {
         val sid = filter.siteId ?: return null
-        for ((k, v) in ptSiteErrors) {
-            if (k.equals(sid, ignoreCase = true) || k.equals(filter.label, ignoreCase = true)) {
+        val normLabel = filter.label.trim()
+        for ((rawKey, rawVal) in ptSiteErrors) {
+            val k = rawKey.trim()
+            val v = rawVal.trim()
+            if (k.isEmpty() || v.isEmpty()) continue
+            if (k.equals(sid, ignoreCase = true) || k.equals(normLabel, ignoreCase = true)) {
                 return v
             }
         }
@@ -1629,10 +1998,10 @@ data class SearchState(
     /** True only when DIC is actually unavailable/needs manual fallback on the DIC tab. */
     val isDicManualFallbackNeeded: Boolean
         get() {
-            if (selectedSourceFilter != SourceFilter.DIC) return false
+            if (!selectedSourceFilter.isDic) return false
             if (!bridgeConfigured) return true
             if (siteErrorFor(SourceFilter.DIC) != null) return true
-            val dicStatus = bridgeSites["dic"]
+            val dicStatus = bridgeSites[SourceFilter.DIC_ID]
             return dicStatus == null || !dicStatus.enabled || !dicStatus.ok || dicStatus.isPhoneOnly
         }
 
@@ -1643,15 +2012,17 @@ data class SearchState(
         get() = selectedQueue.mapTo(HashSet()) { it.releaseKey }
 
     val showDicBrowserHint: Boolean
-        get() = ptSiteErrors.keys.any { it.equals("dic", ignoreCase = true) || it.equals("DIC Music", ignoreCase = true) } ||
-            bridgeDicAuthFailed
+        get() = ptSiteErrors.keys.any {
+            val k = it.trim()
+            k.equals(SourceFilter.DIC_ID, ignoreCase = true) || k.equals(SourceFilter.DIC.label, ignoreCase = true)
+        } || bridgeDicAuthFailed
 
     val showMteamBrowserHint: Boolean
         get() = ptPanelOpen && (
             !bridgeSelectedDownload ||
                 bridgeMteamAuthFailed ||
                 siteErrorFor(SourceFilter.MTEAM) != null ||
-                (ptSearched && ptResults.any { it.siteId.equals("mteam", ignoreCase = true) && it.selectionId.isNullOrBlank() })
+                (ptSearched && ptResults.any { it.siteId.equals(SourceFilter.MTEAM_ID, ignoreCase = true) && it.selectionId.isNullOrBlank() })
             )
 
     /** True ONLY after a non-blank query completes cleanly with zero library matches and no error. */

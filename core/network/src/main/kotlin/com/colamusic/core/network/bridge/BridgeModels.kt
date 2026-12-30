@@ -13,6 +13,7 @@ data class BridgeSiteStatus(
     val mode: String? = null,
     @SerialName("phone_only") val phoneOnly: Boolean = false,
     @SerialName("fl_tokens") val flTokens: Int? = null,
+    @SerialName("recent_only") val recentOnly: Boolean? = null,
 ) {
     /**
      * True when this site is reported as phone-browser-only backup (explicit `phone_only`/`mode`,
@@ -96,26 +97,40 @@ data class PtSearchResponse(
     @SerialName("site_errors") val siteErrors: Map<String, String> = emptyMap(),
 ) {
     /**
-     * Per-provider candidate lists keyed by normalized lowercase site ID (`mteam`, `dic`, `1ptba`, `52pt`).
-     * Falls back to grouping [results] by `siteId` for older servers that do not send `site_results`.
+     * Per-provider candidate lists keyed by normalized lowercase site ID (e.g. `mteam`, `dic`, `1ptba`, `52pt`, `lunacd`).
+     * Falls back to grouping [results] by normalized `siteId` for older servers that do not send `site_results`.
+     * Ignores blank/control-only keys and merges duplicate normalized keys safely.
      */
     fun resolvedSiteResults(): Map<String, List<PtTorrentCandidate>> {
         if (siteResults.isNotEmpty()) {
             val normalized = LinkedHashMap<String, List<PtTorrentCandidate>>(siteResults.size)
             for ((rawKey, list) in siteResults) {
-                val key = rawKey.trim().lowercase()
-                if (key.isNotEmpty()) normalized[key] = list
+                val key = rawKey.trim().lowercase().filter { !it.isISOControl() }
+                if (key.isEmpty()) continue
+                val existing = normalized[key]
+                normalized[key] = if (existing == null) list else (existing + list).distinctBy { it.stableReleaseKey }
             }
             return normalized
         }
-        return results.groupBy { it.siteId.trim().lowercase() }
+        val grouped = LinkedHashMap<String, MutableList<PtTorrentCandidate>>()
+        for (c in results) {
+            val key = c.siteId.trim().lowercase().filter { !it.isISOControl() }
+            if (key.isEmpty()) continue
+            grouped.getOrPut(key) { mutableListOf() }.add(c)
+        }
+        return grouped
     }
 
-    /** Matches `site_errors` by either provider ID (e.g. `1ptba`) or display name (e.g. `1PTBA`). */
+    /** Matches `site_errors` by either provider ID (e.g. `lunacd`) or display name (e.g. `LunaCD`). */
     fun siteErrorFor(siteId: String, displayName: String? = null): String? {
-        for ((k, v) in siteErrors) {
-            if (k.equals(siteId, ignoreCase = true)) return v
-            if (!displayName.isNullOrBlank() && k.equals(displayName, ignoreCase = true)) return v
+        val normId = siteId.trim()
+        val normDisplay = displayName?.trim()
+        for ((rawKey, rawVal) in siteErrors) {
+            val k = rawKey.trim()
+            val v = rawVal.trim()
+            if (k.isEmpty() || v.isEmpty()) continue
+            if (k.equals(normId, ignoreCase = true)) return v
+            if (!normDisplay.isNullOrEmpty() && k.equals(normDisplay, ignoreCase = true)) return v
         }
         return null
     }
@@ -140,8 +155,11 @@ data class ColaJob(
     private val normalizedState: String
         get() = state.trim().lowercase()
 
+    val isIndexing: Boolean
+        get() = normalizedState == "indexing"
+
     val isActive: Boolean
-        get() = normalizedState == "queued" || normalizedState == "downloading" || normalizedState == "indexing"
+        get() = normalizedState == "queued" || normalizedState == "downloading" || isIndexing
 
     val isReady: Boolean
         get() = normalizedState == "ready" ||

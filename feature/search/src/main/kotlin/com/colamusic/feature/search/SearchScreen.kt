@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -118,6 +119,7 @@ import com.colamusic.core.ui.CoverArt
 import com.colamusic.core.ui.EmptyStateView
 import com.colamusic.core.ui.SectionHeader
 import com.colamusic.core.ui.SongRowSkeleton
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private const val OFFICIAL_MTEAM_URL = "https://kp.m-team.cc/"
@@ -162,12 +164,43 @@ fun SearchScreen(
     LaunchedEffect(lifecycleOwner, state.bridgeConfigured, state.hasActiveColaJobs) {
         if (!state.bridgeConfigured || !state.hasActiveColaJobs) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            vm.pollColaJobsWhileActive()
+            while (true) {
+                vm.pollColaJobsWhileActive()
+                val cur = vm.state.value
+                if (!cur.bridgeConfigured || !cur.hasActiveColaJobs) break
+                delay(SearchViewModel.JOB_POLL_RESUME_PAUSE_MS)
+                val afterPause = vm.state.value
+                if (!afterPause.bridgeConfigured || !afterPause.hasActiveColaJobs) break
+            }
         }
     }
 
-    // Final explicit confirmation dialog (single & bulk, with editable DIC freeleech token opt-in & failure recovery)
-    if (state.confirmingSelectedQueue && state.selectedQueue.isNotEmpty()) {
+    // Isolated single-item direct download confirmation (never submits unrelated checked items)
+    val singleDownload = state.pendingSingleDownload
+    if (singleDownload != null) {
+        val singleCouponSpend = if (singleDownload.canToggleCoupon && singleDownload.useCoupon) 1 else 0
+        val dicTokens = state.dicFlTokens
+        val singleOverBudget = dicTokens != null && singleCouponSpend > dicTokens
+        SelectedDownloadConfirmDialog(
+            items = listOf(singleDownload),
+            totalBytes = singleDownload.sizeBytes.coerceAtLeast(0L),
+            dicFlTokens = state.dicFlTokens,
+            plannedCouponSpend = singleCouponSpend,
+            isCouponOverBudget = singleOverBudget,
+            onToggleCoupon = vm::toggleSelectedItemCoupon,
+            onRemoveItem = { vm.dismissConfirmSingleDownload() },
+            onRefreshExpired = vm::refreshExpiredSelection,
+            onClearFailed = vm::dismissConfirmSingleDownload,
+            onClearAll = vm::dismissConfirmSingleDownload,
+            onOpenBridgeSettings = {
+                vm.dismissConfirmSingleDownload()
+                onOpenBridgeSettings()
+            },
+            onConfirm = vm::confirmSingleDownload,
+            onDismiss = vm::dismissConfirmSingleDownload,
+        )
+    } else if (state.confirmingSelectedQueue && state.selectedQueue.isNotEmpty()) {
+        // Final explicit confirmation dialog for manually checked multi-select queue
         SelectedDownloadConfirmDialog(
             items = state.selectedQueue,
             totalBytes = state.selectedTotalBytes,
@@ -915,7 +948,7 @@ private fun ExtendedSourcesPanel(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                if (state.selectedSourceFilter == SourceFilter.DIC && state.dicFlTokens != null) {
+                if (state.selectedSourceFilter.isDic && state.dicFlTokens != null) {
                     SmallBadge(
                         text = "令牌 ${state.dicFlTokens}",
                         container = MaterialTheme.colorScheme.primaryContainer,
@@ -952,14 +985,14 @@ private fun ExtendedSourcesPanel(
                 return@Column
             }
 
-            // Width-adaptive 5-source filter chips: all 4 providers always discoverable, never clipped
+            // Width-adaptive dynamic source filter chips: `全部` first + all configured/discovered sites
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                SourceFilter.entries.forEach { filter ->
-                    val selected = state.selectedSourceFilter == filter
+                state.availableSourceFilters.forEach { filter ->
+                    val selected = state.selectedSourceFilter.siteId == filter.siteId
                     val count = state.resultCountFor(filter)
                     val siteErr = state.siteErrorFor(filter)
                     val siteStatus = state.siteStatusFor(filter)
@@ -983,7 +1016,9 @@ private fun ExtendedSourcesPanel(
                         } else null,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .widthIn(max = 180.dp)
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -1003,14 +1038,15 @@ private fun ExtendedSourcesPanel(
                                 else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
 
-            // Concise tab-specific scope caption for recent-50 sites
-            if (state.selectedSourceFilter.isRecentListingOnly) {
+            // Concise tab-specific scope caption matching active tab's recent_only capability (or 1PTBA/52PT/PTHive fallback)
+            if (state.isSiteRecentOnly(state.selectedSourceFilter)) {
                 Text(
                     "仅检索最近 50 条音乐发布",
                     style = MaterialTheme.typography.labelSmall,
@@ -1047,8 +1083,8 @@ private fun ExtendedSourcesPanel(
                     val activeSiteError = state.siteErrorFor(activeFilter)
                     val activeSiteStatus = state.siteStatusFor(activeFilter)
 
-                    // Show concise error / neutral status for active filter
-                    if (activeFilter == SourceFilter.ALL && state.ptSiteErrors.isNotEmpty()) {
+                    // Show concise error / offline / neutral status for active filter
+                    if (activeFilter.isAll && state.ptSiteErrors.isNotEmpty()) {
                         Text(
                             "部分站点异常：" + state.ptSiteErrors.entries.joinToString("；") { "${it.key}: ${it.value}" },
                             style = MaterialTheme.typography.labelSmall,
@@ -1070,9 +1106,15 @@ private fun ExtendedSourcesPanel(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    } else if (activeSiteStatus != null && !activeSiteStatus.ok && !activeSiteStatus.isPhoneOnly) {
+                        Text(
+                            activeSiteStatus.message.ifBlank { "${activeFilter.label} 当前离线或未就绪" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
 
-                    // Candidate list (top 3 for ALL, top 10 per individual PT site)
+                    // Candidate list (top 10 for ALL and each site by default)
                     if (visible.isNotEmpty()) {
                         if (!state.bridgeSelectedDownload) {
                             Text(
@@ -1092,7 +1134,7 @@ private fun ExtendedSourcesPanel(
                                     )
                                 ExtendedCandidateCard(
                                     candidate = candidate,
-                                    showSourceBadge = activeFilter == SourceFilter.ALL,
+                                    showSourceBadge = activeFilter.isAll,
                                     directDownloadEnabled = directEnabled,
                                     isMetadataOnly = candidate.qualityBadge.trim() == "仅目录",
                                     isSelected = isSelected,
@@ -1120,11 +1162,11 @@ private fun ExtendedSourcesPanel(
                         }
                     } else if (activeSiteError == null) {
                         val emptyText = when {
-                            activeFilter.isRecentListingOnly ->
+                            state.isSiteRecentOnly(activeFilter) ->
                                 "${activeFilter.label} 最近 50 条音乐发布中未找到「${state.query}」"
-                            activeFilter == SourceFilter.ALL ->
+                            activeFilter.isAll ->
                                 "未找到「${state.query}」，可尝试「歌手 专辑名」"
-                            activeSiteStatus != null && !activeSiteStatus.enabled -> null
+                            activeSiteStatus != null && (!activeSiteStatus.enabled || (!activeSiteStatus.ok && !activeSiteStatus.isPhoneOnly)) -> null
                             else ->
                                 "${activeFilter.label} 暂无「${state.query}」的匹配结果"
                         }
@@ -1177,7 +1219,7 @@ private fun ExtendedSourcesPanel(
                                 }
                             }
                         }
-                    } else if (activeFilter == SourceFilter.MTEAM && state.showMteamBrowserHint) {
+                    } else if (activeFilter.isMteam && state.showMteamBrowserHint) {
                         OutlinedButton(
                             onClick = { onOpenOfficialSite(OFFICIAL_MTEAM_URL) },
                             shape = RoundedCornerShape(10.dp),
@@ -1209,17 +1251,18 @@ private fun ExtendedCandidateCard(
     onDirectDownload: () -> Unit,
 ) {
     val isDic = candidate.siteId.equals("dic", ignoreCase = true)
+    val checked = directDownloadEnabled && isSelected
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        color = if (checked) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
         } else {
             MaterialTheme.colorScheme.surface
         },
         border = BorderStroke(
-            width = if (isSelected) 1.1.dp else 0.5.dp,
-            color = if (isSelected) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            width = if (checked) 1.4.dp else 0.5.dp,
+            color = if (checked) {
+                MaterialTheme.colorScheme.primary
             } else {
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             },
@@ -1239,19 +1282,31 @@ private fun ExtendedCandidateCard(
                 Text(
                     candidate.title,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 if (directDownloadEnabled) {
-                    Icon(
-                        imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                        contentDescription = if (isSelected) "已选" else "选择",
-                        tint = if (isSelected) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                        modifier = Modifier.size(20.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (checked) {
+                            SmallBadge(
+                                text = "已选",
+                                container = MaterialTheme.colorScheme.primary,
+                                content = MaterialTheme.colorScheme.onPrimary,
+                            )
+                        }
+                        Icon(
+                            imageVector = if (checked) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                            contentDescription = if (checked) "已勾选" else "勾选",
+                            tint = if (checked) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
 

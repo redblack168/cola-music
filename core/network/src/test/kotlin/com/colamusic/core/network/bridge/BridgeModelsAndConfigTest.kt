@@ -721,4 +721,69 @@ class BridgeModelsAndConfigTest {
         }
         assertTrue(ColaJob(id = "j-err", state = "failed", name = "Err").isError)
     }
+
+    @Test
+    fun ptSearchResponseNormalizesExtraSiteKeysMergesDuplicatesSkipsBlankAndMatchesErrors() {
+        val payload = """
+            {
+              "query": "富士山下",
+              "results": [
+                {"site_id":"  LunaCD ","site_name":"LunaCD","torrent_id":"l1","title":"富士山下 FLAC","selection_id":"sel-l1"}
+              ],
+              "site_results": {
+                "  ": [],
+                "\t\n": [],
+                "LunaCD": [
+                  {"site_id":"lunacd","site_name":"LunaCD","torrent_id":"l1","title":"富士山下 FLAC","selection_id":"sel-l1"}
+                ],
+                " lunacd ": [
+                  {"site_id":"lunacd","site_name":"LunaCD","torrent_id":"l2","title":"富士山下 24bit","selection_id":"sel-l2"}
+                ],
+                "empty_extra": []
+              },
+              "site_errors": {
+                " LunaCD ": "站点响应超时",
+                " ": "ignored"
+              }
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString<PtSearchResponse>(payload)
+        val resolved = parsed.resolvedSiteResults()
+        assertEquals(setOf("lunacd", "empty_extra"), resolved.keys)
+        assertEquals(listOf("sel-l1", "sel-l2"), resolved["lunacd"]?.map { it.selectionId })
+        assertEquals(emptyList<PtTorrentCandidate>(), resolved["empty_extra"])
+        assertEquals("站点响应超时", parsed.siteErrorFor("lunacd", "LunaCD"))
+
+        // Older server without site_results drops blank site_id entries and groups valid extra site
+        val legacy = PtSearchResponse(
+            query = "富士山下",
+            results = listOf(
+                PtTorrentCandidate("   ", "", "bad", "Malformed"),
+                PtTorrentCandidate(" LunaCD ", "LunaCD", "l3", "富士山下 CD", selectionId = "sel-l3"),
+            ),
+        )
+        val legacyGrouped = legacy.resolvedSiteResults()
+        assertEquals(setOf("lunacd"), legacyGrouped.keys)
+        assertEquals(listOf("sel-l3"), legacyGrouped["lunacd"]?.map { it.selectionId })
+    }
+
+    @Test
+    fun bridgeSiteStatusDecodesOptionalRecentOnlyFlag() {
+        val status = json.decodeFromString<BridgeStatusResponse>(
+            """
+            {
+              "ok": true,
+              "version": "2.4",
+              "sites": [
+                {"id":"pthive","name":"PTHive","enabled":true,"ok":true,"recent_only":true},
+                {"id":"lunacd","name":"LunaCD","enabled":true,"ok":true,"recent_only":false},
+                {"id":"1ptba","name":"1PTBA","enabled":true,"ok":true}
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(true, status.sites[0].recentOnly)
+        assertEquals(false, status.sites[1].recentOnly)
+        assertNull(status.sites[2].recentOnly)
+    }
 }
